@@ -72,12 +72,14 @@ interface SubLat {
   rules: PN[];
   mass: Float32Array;
   momentum: Float32Array;
+  prevCombined: Float32Array;
 }
 
 interface Metrics {
   SI: number; ESR: number; ED: number;
   Ep: number; Ek: number; Et: number;
   meanSpeed: number; energyRatio: number;
+  complexity: number;
 }
 
 function randn(): number {
@@ -105,6 +107,7 @@ function mkSubLat(): SubLat {
     rules: [mkNode(), mkNode()],
     mass,
     momentum: new Float32Array(N),
+    prevCombined: new Float32Array(N),
   };
 }
 
@@ -127,13 +130,48 @@ function stepSubLat(sub: SubLat): [Metrics, Float32Array] {
     sub.momentum[i] = 0.97 * sub.momentum[i] + 0.03 * combined[i];
   }
   let stable = 0, excited = 0, Ek = 0, Ep = 0;
+  let sumAbs = 0, temporalChange = 0;
   for (let i = 0; i < N; i++) {
     const v = combined[i], m = sub.momentum[i];
     if (Math.abs(v) < 5) stable++;
     if (Math.abs(v) > sub.theta) excited++;
     Ek += 0.5 * sub.mass[i] * m * m;
     Ep += 0.5 * sub.mass[i] * v * v;
+    sumAbs += Math.abs(v);
+    temporalChange += Math.abs(v - sub.prevCombined[i]);
   }
+  // Spatial variety: std dev of absolute field values (rewards diversity, not saturation)
+  const meanAbs = sumAbs / N;
+  let variance = 0;
+  for (let i = 0; i < N; i++) {
+    const d = Math.abs(combined[i]) - meanAbs;
+    variance += d * d;
+  }
+  const spatialVariety = Math.sqrt(variance / N) / 10; // normalized 0-1 (std max ~10)
+  // Temporal change: how much the field changed from last tick (rewards active dynamics)
+  const temporalRate = Math.min(1, (temporalChange / N) / 4);
+  // Edge density: fraction of cells that differ significantly from neighbours
+  let edgeCells = 0;
+  for (let x = 0; x < S; x++) {
+    for (let y = 0; y < S; y++) {
+      for (let z = 0; z < S; z++) {
+        const idx = x * S * S + y * S + z;
+        const v = combined[idx];
+        if (x > 0 && Math.abs(v - combined[(x - 1) * S * S + y * S + z]) > 1.5) { edgeCells++; continue; }
+        if (y > 0 && Math.abs(v - combined[x * S * S + (y - 1) * S + z]) > 1.5) { edgeCells++; continue; }
+        if (z > 0 && Math.abs(v - combined[x * S * S + y * S + (z - 1)]) > 1.5) { edgeCells++; continue; }
+      }
+    }
+  }
+  const edgeDensity = edgeCells / N;
+  // Composite complexity score — rewards structured, active, diverse fields
+  const complexity = Math.min(1,
+    spatialVariety * 0.4 +
+    temporalRate  * 0.3 +
+    edgeDensity   * 0.3
+  );
+  // Update prevCombined for next tick's temporal change calc
+  sub.prevCombined.set(combined);
   let edSum = 0;
   for (let i = 0; i < N; i++) edSum += Math.abs(sub.obs[0][i] - sub.obs[NUM_OBS - 1][i]);
   const Et = Ek + Ep;
@@ -144,6 +182,7 @@ function stepSubLat(sub: SubLat): [Metrics, Float32Array] {
     Ep, Ek, Et,
     meanSpeed: sub.momentum.reduce((s, v) => s + Math.abs(v), 0) / N,
     energyRatio: Et > 0 ? Ek / Et : 0,
+    complexity,
   }, combined];
 }
 
@@ -238,6 +277,7 @@ interface VisStats {
   SI: number; ESR: number; ED: number;
   Ep: number; Ek: number; Et: number;
   meanSpeed: number; energyRatio: number;
+  complexity: number;
   phiFormula: string;
   legacyCount: number;
   legacySeeded: boolean;
@@ -269,7 +309,7 @@ export default function UniverseSimulation() {
   const [running, setRunning] = useState(true);
   const [stats, setStats] = useState<VisStats>({
     universe: 1, generation: 0, SI: 100, ESR: 0, ED: 0, Ep: 0, Ek: 0, Et: 0,
-    meanSpeed: 0, energyRatio: 0, phiFormula: "initializing…",
+    meanSpeed: 0, energyRatio: 0, complexity: 0, phiFormula: "initializing…",
     legacyCount: 0, legacySeeded: false,
   });
 
@@ -334,17 +374,17 @@ export default function UniverseSimulation() {
         for (let i = 0; i < popRef.current.length; i++) {
           const sub = popRef.current[i];
           const [metrics, combined] = stepSubLat(sub);
-          // EMA score for evolution selection
-          esrScoresRef.current[i] = (esrScoresRef.current[i] ?? 0) * 0.9 + metrics.ESR * 0.1;
-          if (metrics.ESR > bestESR) {
-            bestESR = metrics.ESR;
+          // EMA score uses COMPLEXITY — rewards rich patterns, not raw saturation
+          esrScoresRef.current[i] = (esrScoresRef.current[i] ?? 0) * 0.9 + metrics.complexity * 0.1;
+          if (metrics.complexity > bestESR) {
+            bestESR = metrics.complexity;
             bestMetrics = metrics;
             combinedRef.current = combined;
             bestFormula = descNode(sub.rules[0]);
           }
           // Track best rule across this entire universe's lifetime
-          if (metrics.ESR > bestEsrThisUniverseRef.current) {
-            bestEsrThisUniverseRef.current = metrics.ESR;
+          if (metrics.complexity > bestEsrThisUniverseRef.current) {
+            bestEsrThisUniverseRef.current = metrics.complexity;
             bestRuleThisUniverseRef.current = sub.rules[0];
           }
         }
@@ -375,6 +415,7 @@ export default function UniverseSimulation() {
             Ep: m.Ep, Ek: m.Ek, Et: m.Et,
             meanSpeed: m.meanSpeed,
             energyRatio: m.energyRatio,
+            complexity: m.complexity,
             phiFormula: bestFormula,
             legacyCount: legacyRef.current.length,
           }));
@@ -400,7 +441,7 @@ export default function UniverseSimulation() {
 
   const esrColor = stats.ESR > 60 ? "text-red-400" : stats.ESR > 30 ? "text-yellow-400" : "text-green-400";
   const siColor = stats.SI > 80 ? "text-green-400" : stats.SI > 50 ? "text-yellow-400" : "text-red-400";
-  const ratioColor = stats.energyRatio > 0.6 ? "text-orange-400" : stats.energyRatio > 0.3 ? "text-yellow-400" : "text-blue-400";
+  const complexityColor = stats.complexity > 0.6 ? "text-emerald-400" : stats.complexity > 0.3 ? "text-lime-400" : "text-gray-400";
 
   return (
     <div className="flex flex-col items-center justify-center min-h-screen bg-gray-950 text-white select-none p-4">
@@ -453,12 +494,12 @@ export default function UniverseSimulation() {
 
         {/* Physics stats */}
         <div className="mt-3 grid grid-cols-3 sm:grid-cols-6 gap-2">
+          <Pill label="Complexity" value={`${(stats.complexity * 100).toFixed(1)}%`} color={complexityColor} />
           <Pill label="ESR %" value={`${stats.ESR.toFixed(1)}%`} color={esrColor} />
           <Pill label="SI %" value={`${stats.SI.toFixed(1)}%`} color={siColor} />
           <Pill label="Entangle Δ" value={stats.ED.toFixed(3)} color="text-cyan-400" />
           <Pill label="Ep (pot.)" value={stats.Ep.toFixed(2)} color="text-blue-400" />
           <Pill label="Ek (kin.)" value={stats.Ek.toFixed(2)} color="text-orange-400" />
-          <Pill label="Ek/Et ratio" value={`${(stats.energyRatio * 100).toFixed(1)}%`} color={ratioColor} />
         </div>
 
         {/* Controls */}
@@ -481,7 +522,7 @@ export default function UniverseSimulation() {
         {/* Legend */}
         <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-[10px] text-gray-500 text-center">
           <div><span className="text-red-400">■</span> Positive field · <span className="text-blue-400">■</span> Negative field</div>
-          <div><span className="text-yellow-400">ESR</span> Excitation Rate · <span className="text-green-400">SI</span> Stability Index</div>
+          <div><span className="text-emerald-400">Complexity</span> fitness score · <span className="text-yellow-400">ESR</span> excitation rate</div>
           <div><span className="text-cyan-400">Δ</span> Observer entanglement distance</div>
           <div><span className="text-purple-400">φ(x)</span> Active evolved physics rule</div>
         </div>
