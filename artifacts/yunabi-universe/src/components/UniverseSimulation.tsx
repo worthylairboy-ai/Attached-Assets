@@ -1,267 +1,315 @@
 import { useRef, useEffect, useState, useCallback } from "react";
 
-const GRID_SIZE = 50;
-const ALPHA = 0.15;
-const BETA = 0.05;
-const GAMMA = 0.2;
-const OMEGA_FEEDBACK = 0.15;
-const OMEGA_DECAY = 0.97;
+// ===================== CONSTANTS =====================
+const S = 6;               // lattice dimension (S×S×S cells)
+const N = S * S * S;       // total cells per sublattice
+const NUM_OBS = 2;         // observers per sublattice
+const POP_SIZE = 4;        // population size for evolution
+const TICKS_PER_GEN = 18;  // animation frames between evolutionary steps
 
-type Mode = "inject" | "stabilize" | "chaos";
+// ===================== PHI NODE (Genetic Programming) =====================
+type NT = "const" | "input" | "op" | "cond";
+type Op = "+" | "-" | "*" | "/" | "tanh" | "sin";
 
-interface Stats {
-  step: number;
-  totalEnergy: number;
-  avgField: number;
-  maxVal: number;
-  minVal: number;
-  positivePct: number;
-  omegaEnergy: number;
+interface PN {
+  t: NT;
+  val?: number;
+  op?: Op;
+  l?: PN; r?: PN;
+  cond?: PN; tr?: PN; fl?: PN;
 }
 
-function phiRule(val: number): number {
-  return Math.tanh(val) + 0.3 * Math.sin(val);
+const OPS: Op[] = ["+", "-", "*", "/", "tanh", "sin"];
+const NTS: NT[] = ["const", "input", "op", "cond"];
+
+function mkNode(depth = 0): PN {
+  if (depth >= 3) return Math.random() < 0.6 ? { t: "input" } : { t: "const", val: Math.random() * 2 - 1 };
+  const t = NTS[Math.floor(Math.random() * NTS.length)];
+  if (t === "const") return { t, val: Math.random() * 2 - 1 };
+  if (t === "input") return { t };
+  if (t === "op") return { t, op: OPS[Math.floor(Math.random() * OPS.length)], l: mkNode(depth + 1), r: mkNode(depth + 1) };
+  return { t: "cond", cond: mkNode(depth + 1), tr: mkNode(depth + 1), fl: mkNode(depth + 1) };
+}
+
+function evalNode(n: PN, x: number): number {
+  if (n.t === "const") return n.val!;
+  if (n.t === "input") return x;
+  if (n.t === "op") {
+    const l = evalNode(n.l!, x), r = evalNode(n.r!, x);
+    if (n.op === "+") return l + r;
+    if (n.op === "-") return l - r;
+    if (n.op === "*") return l * r;
+    if (n.op === "/") return l / (Math.abs(r) + 1e-6);
+    if (n.op === "tanh") return Math.tanh(l);
+    if (n.op === "sin") return Math.sin(l);
+  }
+  if (n.t === "cond") return evalNode(n.cond!, x) > 0 ? evalNode(n.tr!, x) : evalNode(n.fl!, x);
+  return 0;
+}
+
+function mutNode(n: PN, rate = 0.2): PN {
+  if (Math.random() < rate) return mkNode();
+  if (n.t === "op") return { ...n, l: mutNode(n.l!, rate), r: mutNode(n.r!, rate) };
+  if (n.t === "cond") return { ...n, cond: mutNode(n.cond!, rate), tr: mutNode(n.tr!, rate), fl: mutNode(n.fl!, rate) };
+  return n;
+}
+
+function descNode(n: PN, d = 0): string {
+  if (d > 2) return "…";
+  if (n.t === "const") return n.val!.toFixed(2);
+  if (n.t === "input") return "x";
+  if (n.t === "op") {
+    if (n.op === "tanh" || n.op === "sin") return `${n.op}(${descNode(n.l!, d + 1)})`;
+    return `(${descNode(n.l!, d + 1)}${n.op}${descNode(n.r!, d + 1)})`;
+  }
+  return `[${descNode(n.cond!, d + 1)}>0?${descNode(n.tr!, d + 1)}:${descNode(n.fl!, d + 1)}]`;
+}
+
+// ===================== SUBLATTICE =====================
+interface SubLat {
+  alpha: number; beta: number; gamma: number; theta: number;
+  obs: Float32Array[];
+  rules: PN[];
+  mass: Float32Array;
+  momentum: Float32Array;
+}
+
+interface Metrics {
+  SI: number; ESR: number; ED: number;
+  Ep: number; Ek: number; Et: number;
+  meanSpeed: number; energyRatio: number;
 }
 
 function randn(): number {
   let u = 0, v = 0;
-  while (u === 0) u = Math.random();
-  while (v === 0) v = Math.random();
-  return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+  while (!u) u = Math.random();
+  while (!v) v = Math.random();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
 }
 
-function createGrid(size: number, fill: () => number): Float32Array {
-  const arr = new Float32Array(size * size);
-  for (let i = 0; i < arr.length; i++) arr[i] = fill();
-  return arr;
-}
-
-function rollRow(grid: Float32Array, size: number, shift: number): Float32Array {
-  const out = new Float32Array(size * size);
-  for (let r = 0; r < size; r++) {
-    const srcRow = ((r - shift) % size + size) % size;
-    for (let c = 0; c < size; c++) {
-      out[r * size + c] = grid[srcRow * size + c];
-    }
-  }
-  return out;
-}
-
-function rollCol(grid: Float32Array, size: number, shift: number): Float32Array {
-  const out = new Float32Array(size * size);
-  for (let r = 0; r < size; r++) {
-    for (let c = 0; c < size; c++) {
-      const srcCol = ((c - shift) % size + size) % size;
-      out[r * size + c] = grid[r * size + srcCol];
-    }
-  }
-  return out;
-}
-
-function updateGrid(
-  grid: Float32Array,
-  omega: Float32Array,
-  size: number
-): [Float32Array, Float32Array] {
-  const newGrid = new Float32Array(size * size);
-  const newOmega = new Float32Array(size * size);
-
-  for (let i = 0; i < size * size; i++) {
-    const phi = phiRule(grid[i]);
-    const noise = BETA * randn();
-    newGrid[i] = grid[i] + ALPHA * phi + noise;
-    newOmega[i] = OMEGA_DECAY * omega[i] + (1 - OMEGA_DECAY) * newGrid[i];
-    newGrid[i] += OMEGA_FEEDBACK * newOmega[i];
-  }
-
-  const up = rollRow(newGrid, size, 1);
-  const down = rollRow(newGrid, size, -1);
-  const left = rollCol(newGrid, size, 1);
-  const right = rollCol(newGrid, size, -1);
-
-  const result = new Float32Array(size * size);
-  for (let i = 0; i < size * size; i++) {
-    const smooth = (up[i] + down[i] + left[i] + right[i]) / 4;
-    const raw = (1 - GAMMA) * newGrid[i] + GAMMA * smooth;
-    result[i] = Math.max(-20, Math.min(20, raw));
-  }
-
-  return [result, newOmega];
-}
-
-function computeStats(grid: Float32Array, omega: Float32Array, step: number): Stats {
-  const n = grid.length;
-  let sum = 0, sumAbs = 0, max = -Infinity, min = Infinity, pos = 0, omegaSum = 0;
-  for (let i = 0; i < n; i++) {
-    const v = grid[i];
-    sum += v;
-    sumAbs += Math.abs(v);
-    if (v > max) max = v;
-    if (v < min) min = v;
-    if (v > 0) pos++;
-    omegaSum += Math.abs(omega[i]);
-  }
+function mkSubLat(): SubLat {
+  const base = new Float32Array(N);
+  for (let i = 0; i < N; i++) base[i] = randn();
+  const mass = new Float32Array(N);
+  for (let i = 0; i < N; i++) mass[i] = Math.abs(randn()) + 0.1;
   return {
-    step,
-    totalEnergy: sumAbs,
-    avgField: sum / n,
-    maxVal: max,
-    minVal: min,
-    positivePct: (pos / n) * 100,
-    omegaEnergy: omegaSum,
+    alpha: 0.05 + Math.random() * 0.25,
+    beta: 0.1 + Math.random() * 0.35,
+    gamma: 0.3 + Math.random() * 0.5,
+    theta: 2.0 + Math.random(),
+    obs: Array.from({ length: NUM_OBS }, () => {
+      const o = new Float32Array(N);
+      for (let i = 0; i < N; i++) o[i] = base[i] + 0.1 * randn();
+      return o;
+    }),
+    rules: [mkNode(), mkNode()],
+    mass,
+    momentum: new Float32Array(N),
   };
 }
 
-function StatBox({ label, value, color }: { label: string; value: string; color?: string }) {
+function stepSubLat(sub: SubLat): [Metrics, Float32Array] {
+  for (let k = 0; k < NUM_OBS; k++) {
+    const rule = sub.rules[Math.floor(Math.random() * sub.rules.length)];
+    const obs = sub.obs[k];
+    for (let i = 0; i < N; i++) {
+      const phi = evalNode(rule, obs[i]);
+      obs[i] = Math.max(-20, Math.min(20, obs[i] + sub.alpha * phi + sub.beta * randn()));
+    }
+  }
+  for (let i = 0; i < N; i++) {
+    const mean = sub.obs.reduce((s, o) => s + o[i], 0) / NUM_OBS;
+    for (let k = 0; k < NUM_OBS; k++) sub.obs[k][i] += sub.gamma * (mean - sub.obs[k][i]);
+  }
+  const combined = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    combined[i] = sub.obs.reduce((s, o) => s + o[i], 0) / NUM_OBS;
+    sub.momentum[i] = 0.97 * sub.momentum[i] + 0.03 * combined[i];
+  }
+  let stable = 0, excited = 0, Ek = 0, Ep = 0;
+  for (let i = 0; i < N; i++) {
+    const v = combined[i], m = sub.momentum[i];
+    if (Math.abs(v) < 5) stable++;
+    if (Math.abs(v) > sub.theta) excited++;
+    Ek += 0.5 * sub.mass[i] * m * m;
+    Ep += 0.5 * sub.mass[i] * v * v;
+  }
+  let edSum = 0;
+  for (let i = 0; i < N; i++) edSum += Math.abs(sub.obs[0][i] - sub.obs[NUM_OBS - 1][i]);
+  const Et = Ek + Ep;
+  return [{
+    SI: (stable / N) * 100,
+    ESR: (excited / N) * 100,
+    ED: edSum / N,
+    Ep, Ek, Et,
+    meanSpeed: sub.momentum.reduce((s, v) => s + Math.abs(v), 0) / N,
+    energyRatio: Et > 0 ? Ek / Et : 0,
+  }, combined];
+}
+
+function mutateSub(sub: SubLat): SubLat {
+  const n = mkSubLat();
+  n.alpha = Math.max(0.01, sub.alpha * (0.85 + Math.random() * 0.3));
+  n.beta = Math.max(0.01, sub.beta * (0.85 + Math.random() * 0.3));
+  n.gamma = Math.max(0.05, sub.gamma * (0.85 + Math.random() * 0.3));
+  n.theta = sub.theta;
+  n.rules = sub.rules.map(r => mutNode(r));
+  if (Math.random() < 0.3) n.rules.push(mkNode());
+  return n;
+}
+
+// ===================== ISOMETRIC DRAWING =====================
+function drawLattice(canvas: HTMLCanvasElement, state: Float32Array) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  ctx.fillStyle = "#02020f";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const TW = Math.floor(canvas.width / (S * 2.8));
+  const TH = Math.floor(TW * 0.55);
+  const cx = canvas.width / 2;
+  const cy = canvas.height * 0.56;
+
+  type Cell = { ix: number; iy: number; iz: number; val: number; depth: number };
+  const cells: Cell[] = [];
+  for (let x = 0; x < S; x++) {
+    for (let y = 0; y < S; y++) {
+      for (let z = 0; z < S; z++) {
+        const val = state[x * S * S + y * S + z];
+        if (Math.abs(val) > 0.15) cells.push({ ix: x, iy: y, iz: z, val, depth: x + z - y });
+      }
+    }
+  }
+  cells.sort((a, b) => a.depth - b.depth);
+
+  for (const { ix, iy, iz, val } of cells) {
+    const px = cx + (ix - iz) * TW;
+    const py = cy + (ix + iz) * TH * 0.5 - iy * TH;
+    const intensity = Math.min(1, Math.abs(val) / 6);
+    const alpha = 0.2 + intensity * 0.8;
+    const bright = Math.floor(50 + intensity * 205);
+
+    ctx.beginPath();
+    ctx.moveTo(px, py - TH * 0.5);
+    ctx.lineTo(px + TW * 0.88, py);
+    ctx.lineTo(px, py + TH * 0.5);
+    ctx.lineTo(px - TW * 0.88, py);
+    ctx.closePath();
+
+    if (val > 0) {
+      ctx.fillStyle = `rgba(${bright},${Math.floor(bright * 0.18)},${Math.floor(bright * 0.12)},${alpha})`;
+    } else {
+      ctx.fillStyle = `rgba(${Math.floor(bright * 0.12)},${Math.floor(bright * 0.22)},${bright},${alpha})`;
+    }
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.04)";
+    ctx.lineWidth = 0.5;
+    ctx.stroke();
+  }
+}
+
+// ===================== COMPONENT =====================
+interface VisStats {
+  generation: number;
+  SI: number; ESR: number; ED: number;
+  Ep: number; Ek: number; Et: number;
+  meanSpeed: number; energyRatio: number;
+  phiFormula: string;
+}
+
+function Pill({ label, value, color = "text-gray-100" }: { label: string; value: string; color?: string }) {
   return (
-    <div className="flex flex-col items-center bg-gray-900 border border-gray-800 rounded px-3 py-2 min-w-0">
-      <span className={`text-sm font-mono font-semibold ${color ?? "text-gray-100"}`}>{value}</span>
-      <span className="text-xs text-gray-500 mt-0.5 text-center leading-tight">{label}</span>
+    <div className="flex flex-col items-center bg-gray-900/80 border border-gray-800 rounded-lg px-3 py-2 min-w-0">
+      <span className={`text-sm font-mono font-semibold ${color} truncate w-full text-center`}>{value}</span>
+      <span className="text-[10px] text-gray-500 mt-0.5 text-center leading-tight">{label}</span>
     </div>
   );
 }
 
 export default function UniverseSimulation() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const gridRef = useRef<Float32Array>(createGrid(GRID_SIZE, randn));
-  const omegaRef = useRef<Float32Array>(new Float32Array(GRID_SIZE * GRID_SIZE));
-  const modeRef = useRef<Mode>("inject");
-  const mouseDownRef = useRef(false);
-  const mousePosRef = useRef({ x: -1, y: -1 });
-  const animFrameRef = useRef<number>(0);
-  const stepRef = useRef(0);
-  const [mode, setMode] = useState<Mode>("inject");
-  const [running, setRunning] = useState(true);
   const runningRef = useRef(true);
-  const [stats, setStats] = useState<Stats>({
-    step: 0, totalEnergy: 0, avgField: 0, maxVal: 0, minVal: 0, positivePct: 50, omegaEnergy: 0,
+  const tickRef = useRef(0);
+  const genRef = useRef(0);
+  const frameRef = useRef(0);
+  const popRef = useRef<SubLat[]>([]);
+  const esrScoresRef = useRef<number[]>([]);
+  const combinedRef = useRef<Float32Array>(new Float32Array(N));
+
+  const [running, setRunning] = useState(true);
+  const [stats, setStats] = useState<VisStats>({
+    generation: 0, SI: 100, ESR: 0, ED: 0, Ep: 0, Ek: 0, Et: 0,
+    meanSpeed: 0, energyRatio: 0, phiFormula: "initializing…",
   });
 
-  const changeMode = useCallback((m: Mode) => {
-    modeRef.current = m;
-    setMode(m);
+  const resetSim = useCallback(() => {
+    popRef.current = Array.from({ length: POP_SIZE }, mkSubLat);
+    esrScoresRef.current = new Array(POP_SIZE).fill(0);
+    combinedRef.current = new Float32Array(N);
+    tickRef.current = 0;
+    genRef.current = 0;
+    setStats(s => ({ ...s, generation: 0, ESR: 0 }));
   }, []);
 
-  const drawGrid = useCallback((canvas: HTMLCanvasElement) => {
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const grid = gridRef.current;
-    const size = GRID_SIZE;
-    const cellW = canvas.width / size;
-    const cellH = canvas.height / size;
-
-    const imageData = ctx.createImageData(canvas.width, canvas.height);
-    const data = imageData.data;
-
-    for (let r = 0; r < size; r++) {
-      for (let c = 0; c < size; c++) {
-        const val = grid[r * size + c];
-        const intensity = Math.min(255, Math.floor(Math.abs(val) * 80));
-        const px = Math.floor(c * cellW);
-        const py = Math.floor(r * cellH);
-        const pw = Math.ceil(cellW);
-        const ph = Math.ceil(cellH);
-
-        let red = 30, green = 30, blue = 30;
-        if (val > 0) {
-          red = intensity;
-          green = 50;
-          blue = 50;
-        } else {
-          red = 50;
-          green = 50;
-          blue = intensity;
-        }
-
-        for (let dy = 0; dy < ph && py + dy < canvas.height; dy++) {
-          for (let dx = 0; dx < pw && px + dx < canvas.width; dx++) {
-            const idx = ((py + dy) * canvas.width + (px + dx)) * 4;
-            data[idx] = red;
-            data[idx + 1] = green;
-            data[idx + 2] = blue;
-            data[idx + 3] = 255;
-          }
-        }
-      }
-    }
-
-    ctx.putImageData(imageData, 0, 0);
-  }, []);
+  useEffect(() => { resetSim(); }, [resetSim]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
     const loop = () => {
-      if (!runningRef.current) {
-        animFrameRef.current = requestAnimationFrame(loop);
-        return;
-      }
+      if (runningRef.current && popRef.current.length > 0) {
+        tickRef.current++;
 
-      if (mouseDownRef.current) {
-        const { x, y } = mousePosRef.current;
-        if (x >= 0 && x < GRID_SIZE && y >= 0 && y < GRID_SIZE) {
-          const idx = y * GRID_SIZE + x;
-          if (modeRef.current === "inject") {
-            gridRef.current[idx] += 2.0;
-          } else if (modeRef.current === "stabilize") {
-            gridRef.current[idx] = Math.sign(gridRef.current[idx]) * 0.1;
-            omegaRef.current[idx] *= 0.2;
-          } else if (modeRef.current === "chaos") {
-            gridRef.current[idx] += (Math.random() * 6) - 3;
+        let bestESR = -1, bestMetrics: Metrics | null = null, bestFormula = "";
+
+        for (let i = 0; i < popRef.current.length; i++) {
+          const sub = popRef.current[i];
+          const [metrics, combined] = stepSubLat(sub);
+          // EMA score for evolution selection
+          esrScoresRef.current[i] = (esrScoresRef.current[i] ?? 0) * 0.9 + metrics.ESR * 0.1;
+          if (metrics.ESR > bestESR) {
+            bestESR = metrics.ESR;
+            bestMetrics = metrics;
+            combinedRef.current = combined;
+            bestFormula = descNode(sub.rules[0]);
           }
         }
+
+        drawLattice(canvas, combinedRef.current);
+
+        // Evolution step
+        if (tickRef.current % TICKS_PER_GEN === 0) {
+          const scored = popRef.current.map((sub, i) => [sub, esrScoresRef.current[i]] as [SubLat, number]);
+          scored.sort((a, b) => b[1] - a[1]);
+          const survivors = scored.slice(0, 2).map(s => s[0]);
+          const newPop: SubLat[] = [...survivors];
+          for (const s of survivors) {
+            newPop.push(mutateSub(s));
+          }
+          popRef.current = newPop;
+          esrScoresRef.current = new Array(newPop.length).fill(0);
+          genRef.current++;
+        }
+
+        if (tickRef.current % 5 === 0 && bestMetrics) {
+          const m = bestMetrics;
+          setStats({
+            generation: genRef.current,
+            SI: m.SI, ESR: m.ESR, ED: m.ED,
+            Ep: m.Ep, Ek: m.Ek, Et: m.Et,
+            meanSpeed: m.meanSpeed,
+            energyRatio: m.energyRatio,
+            phiFormula: bestFormula,
+          });
+        }
       }
-
-      const [newGrid, newOmega] = updateGrid(gridRef.current, omegaRef.current, GRID_SIZE);
-      gridRef.current = newGrid;
-      omegaRef.current = newOmega;
-      stepRef.current += 1;
-
-      drawGrid(canvas);
-
-      if (stepRef.current % 6 === 0) {
-        setStats(computeStats(gridRef.current, omegaRef.current, stepRef.current));
-      }
-
-      animFrameRef.current = requestAnimationFrame(loop);
+      frameRef.current = requestAnimationFrame(loop);
     };
 
-    animFrameRef.current = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(animFrameRef.current);
-  }, [drawGrid]);
-
-  const getGridPos = useCallback((canvas: HTMLCanvasElement, clientX: number, clientY: number) => {
-    const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    const canvasX = (clientX - rect.left) * scaleX;
-    const canvasY = (clientY - rect.top) * scaleY;
-    return {
-      x: Math.floor((canvasX / canvas.width) * GRID_SIZE),
-      y: Math.floor((canvasY / canvas.height) * GRID_SIZE),
-    };
-  }, []);
-
-  const handleMouseMove = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    mousePosRef.current = getGridPos(canvas, e.clientX, e.clientY);
-  }, [getGridPos]);
-
-  const handleTouchMove = useCallback((e: React.TouchEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    const canvas = canvasRef.current;
-    if (!canvas || e.touches.length === 0) return;
-    const touch = e.touches[0];
-    mousePosRef.current = getGridPos(canvas, touch.clientX, touch.clientY);
-  }, [getGridPos]);
-
-  const handleReset = useCallback(() => {
-    gridRef.current = createGrid(GRID_SIZE, randn);
-    omegaRef.current = new Float32Array(GRID_SIZE * GRID_SIZE);
-    stepRef.current = 0;
-    setStats({ step: 0, totalEnergy: 0, avgField: 0, maxVal: 0, minVal: 0, positivePct: 50, omegaEnergy: 0 });
+    frameRef.current = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(frameRef.current);
   }, []);
 
   const togglePause = useCallback(() => {
@@ -269,116 +317,88 @@ export default function UniverseSimulation() {
     setRunning(r => !r);
   }, []);
 
-  const modeConfig: { mode: Mode; label: string; key: string; color: string; description: string }[] = [
-    { mode: "inject", label: "Inject", key: "1", color: "bg-red-700 hover:bg-red-600", description: "Add energy to the field" },
-    { mode: "stabilize", label: "Stabilize", key: "2", color: "bg-blue-700 hover:bg-blue-600", description: "Collapse local state" },
-    { mode: "chaos", label: "Chaos", key: "3", color: "bg-purple-700 hover:bg-purple-600", description: "Inject random noise" },
-  ];
-
   useEffect(() => {
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === "1") changeMode("inject");
-      if (e.key === "2") changeMode("stabilize");
-      if (e.key === "3") changeMode("chaos");
-      if (e.key === " ") togglePause();
-    };
-    window.addEventListener("keydown", handleKey);
-    return () => window.removeEventListener("keydown", handleKey);
-  }, [changeMode, togglePause]);
+    const h = (e: KeyboardEvent) => { if (e.key === " ") togglePause(); };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, [togglePause]);
 
-  const avgColor = stats.avgField > 0.2 ? "text-red-400" : stats.avgField < -0.2 ? "text-blue-400" : "text-gray-100";
-  const balanceColor = stats.positivePct > 60 ? "text-red-400" : stats.positivePct < 40 ? "text-blue-400" : "text-green-400";
+  const esrColor = stats.ESR > 60 ? "text-red-400" : stats.ESR > 30 ? "text-yellow-400" : "text-green-400";
+  const siColor = stats.SI > 80 ? "text-green-400" : stats.SI > 50 ? "text-yellow-400" : "text-red-400";
+  const ratioColor = stats.energyRatio > 0.6 ? "text-orange-400" : stats.energyRatio > 0.3 ? "text-yellow-400" : "text-blue-400";
 
   return (
-    <div className="flex flex-col items-center justify-center min-h-screen bg-gray-950 text-white select-none">
-      <div className="w-full max-w-2xl px-4">
+    <div className="flex flex-col items-center justify-center min-h-screen bg-gray-950 text-white select-none p-4">
+      <div className="w-full max-w-2xl">
         <div className="mb-3 text-center">
-          <h1 className="text-2xl font-bold tracking-wide text-gray-100">Yunabi Mini Universe</h1>
-          <p className="text-xs text-gray-500 mt-1">
-            Phi field with memory feedback, noise, and entanglement — click or drag to interact
+          <h1 className="text-xl font-bold tracking-wide text-gray-100">Yunabi V78+ Hybrid Universe</h1>
+          <p className="text-xs text-gray-500 mt-0.5">
+            3D evolving lattice · genetic Φ rules · observer entanglement · emergent physics
           </p>
         </div>
 
         <div
-          className="relative w-full rounded-lg overflow-hidden border border-gray-800 shadow-2xl"
+          className="relative w-full rounded-xl overflow-hidden border border-gray-800 shadow-2xl"
           style={{ aspectRatio: "1 / 1" }}
         >
-          <canvas
-            ref={canvasRef}
-            width={600}
-            height={600}
-            className="w-full h-full cursor-crosshair"
-            onMouseDown={() => { mouseDownRef.current = true; }}
-            onMouseUp={() => { mouseDownRef.current = false; }}
-            onMouseLeave={() => { mouseDownRef.current = false; }}
-            onMouseMove={handleMouseMove}
-            onTouchStart={(e) => {
-              e.preventDefault();
-              mouseDownRef.current = true;
-              const canvas = canvasRef.current;
-              if (!canvas || e.touches.length === 0) return;
-              const touch = e.touches[0];
-              mousePosRef.current = getGridPos(canvas, touch.clientX, touch.clientY);
-            }}
-            onTouchEnd={(e) => { e.preventDefault(); mouseDownRef.current = false; }}
-            onTouchMove={handleTouchMove}
-          />
+          <canvas ref={canvasRef} width={600} height={600} className="w-full h-full" />
+
           {!running && (
             <div className="absolute inset-0 flex items-center justify-center bg-black/50 pointer-events-none">
               <span className="text-white text-lg font-semibold tracking-widest opacity-80">PAUSED</span>
             </div>
           )}
+
+          <div className="absolute top-3 left-3 bg-black/60 border border-gray-700 rounded-lg px-3 py-1.5 text-xs font-mono">
+            <span className="text-gray-400">Gen </span>
+            <span className="text-white font-bold">{stats.generation}</span>
+            <span className="text-gray-500 ml-2">pop {popRef.current.length}</span>
+          </div>
+
+          <div className="absolute bottom-3 left-0 right-0 flex justify-center px-4">
+            <div className="bg-black/65 border border-purple-900/60 rounded-lg px-3 py-1 text-xs font-mono text-purple-300 max-w-full truncate">
+              φ(x) = {stats.phiFormula}
+            </div>
+          </div>
         </div>
 
-        <div className="mt-3 grid grid-cols-3 gap-2 sm:grid-cols-6">
-          <StatBox label="Step" value={stats.step.toLocaleString()} />
-          <StatBox label="Total Energy" value={stats.totalEnergy.toFixed(1)} color="text-yellow-400" />
-          <StatBox label="Avg Field" value={stats.avgField.toFixed(3)} color={avgColor} />
-          <StatBox label="Max / Min" value={
-            isFinite(stats.maxVal) && isFinite(stats.minVal)
-              ? `${stats.maxVal.toFixed(2)} / ${stats.minVal.toFixed(2)}`
-              : "—"
-          } />
-          <StatBox label="Positive %" value={`${stats.positivePct.toFixed(1)}%`} color={balanceColor} />
-          <StatBox label="Ω Memory" value={stats.omegaEnergy.toFixed(1)} color="text-purple-400" />
+        {/* Physics stats */}
+        <div className="mt-3 grid grid-cols-3 sm:grid-cols-6 gap-2">
+          <Pill label="ESR %" value={`${stats.ESR.toFixed(1)}%`} color={esrColor} />
+          <Pill label="SI %" value={`${stats.SI.toFixed(1)}%`} color={siColor} />
+          <Pill label="Entangle Δ" value={stats.ED.toFixed(3)} color="text-cyan-400" />
+          <Pill label="Ep (pot.)" value={stats.Ep.toFixed(2)} color="text-blue-400" />
+          <Pill label="Ek (kin.)" value={stats.Ek.toFixed(2)} color="text-orange-400" />
+          <Pill label="Ek/Et ratio" value={`${(stats.energyRatio * 100).toFixed(1)}%`} color={ratioColor} />
         </div>
 
-        <div className="mt-3 flex flex-col gap-2">
-          <div className="flex gap-2 justify-center flex-wrap">
-            {modeConfig.map(({ mode: m, label, key, color, description }) => (
-              <button
-                key={m}
-                onClick={() => changeMode(m)}
-                className={`px-4 py-2 rounded text-sm font-medium transition-all border ${
-                  mode === m
-                    ? `${color} border-white/30 shadow-lg scale-105`
-                    : "bg-gray-800 hover:bg-gray-700 border-gray-700"
-                }`}
-                title={description}
-              >
-                <span className="text-xs text-gray-400 mr-1">[{key}]</span> {label}
-              </button>
-            ))}
-          </div>
+        {/* Controls */}
+        <div className="mt-3 flex gap-2 justify-center">
+          <button
+            onClick={togglePause}
+            className="px-4 py-2 rounded text-sm font-medium bg-gray-700 hover:bg-gray-600 border border-gray-600 transition-all"
+          >
+            {running ? "⏸ Pause" : "▶ Resume"}
+            <span className="text-xs text-gray-400 ml-1">[Space]</span>
+          </button>
+          <button
+            onClick={resetSim}
+            className="px-4 py-2 rounded text-sm font-medium bg-gray-700 hover:bg-gray-600 border border-gray-600 transition-all"
+          >
+            ↺ New Universe
+          </button>
+        </div>
 
-          <div className="flex gap-2 justify-center">
-            <button
-              onClick={togglePause}
-              className="px-4 py-2 rounded text-sm font-medium bg-gray-700 hover:bg-gray-600 border border-gray-600 transition-all"
-            >
-              {running ? "⏸ Pause" : "▶ Resume"} <span className="text-xs text-gray-400 ml-1">[Space]</span>
-            </button>
-            <button
-              onClick={handleReset}
-              className="px-4 py-2 rounded text-sm font-medium bg-gray-700 hover:bg-gray-600 border border-gray-600 transition-all"
-            >
-              ↺ Reset
-            </button>
-          </div>
+        {/* Legend */}
+        <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-[10px] text-gray-500 text-center">
+          <div><span className="text-red-400">■</span> Positive field · <span className="text-blue-400">■</span> Negative field</div>
+          <div><span className="text-yellow-400">ESR</span> Excitation Rate · <span className="text-green-400">SI</span> Stability Index</div>
+          <div><span className="text-cyan-400">Δ</span> Observer entanglement distance</div>
+          <div><span className="text-purple-400">φ(x)</span> Active evolved physics rule</div>
+        </div>
 
-          <div className="text-xs text-gray-600 text-center">
-            α={ALPHA} β={BETA} γ={GAMMA} ωfb={OMEGA_FEEDBACK} ωdecay={OMEGA_DECAY} · grid {GRID_SIZE}×{GRID_SIZE}
-          </div>
+        <div className="text-[10px] text-gray-700 text-center mt-2">
+          {S}³={N} cells · {NUM_OBS} observers · {POP_SIZE} pop · evolves every {TICKS_PER_GEN} ticks
         </div>
       </div>
     </div>
