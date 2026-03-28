@@ -82,7 +82,8 @@ function updateGrid(
   const result = new Float32Array(size * size);
   for (let i = 0; i < size * size; i++) {
     const smooth = (up[i] + down[i] + left[i] + right[i]) / 4;
-    result[i] = (1 - GAMMA) * newGrid[i] + GAMMA * smooth;
+    const raw = (1 - GAMMA) * newGrid[i] + GAMMA * smooth;
+    result[i] = Math.max(-20, Math.min(20, raw));
   }
 
   return [result, newOmega];
@@ -333,7 +334,11 @@ export default function UniverseSimulation() {
           <StatBox label="Step" value={stats.step.toLocaleString()} />
           <StatBox label="Total Energy" value={stats.totalEnergy.toFixed(1)} color="text-yellow-400" />
           <StatBox label="Avg Field" value={stats.avgField.toFixed(3)} color={avgColor} />
-          <StatBox label="Max / Min" value={`${stats.maxVal.toFixed(2)} / ${stats.minVal.toFixed(2)}`} />
+          <StatBox label="Max / Min" value={
+            isFinite(stats.maxVal) && isFinite(stats.minVal)
+              ? `${stats.maxVal.toFixed(2)} / ${stats.minVal.toFixed(2)}`
+              : "—"
+          } />
           <StatBox label="Positive %" value={`${stats.positivePct.toFixed(1)}%`} color={balanceColor} />
           <StatBox label="Ω Memory" value={stats.omegaEnergy.toFixed(1)} color="text-purple-400" />
         </div>
