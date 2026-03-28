@@ -209,13 +209,38 @@ function drawLattice(canvas: HTMLCanvasElement, state: Float32Array) {
   }
 }
 
+// ===================== LEGACY RULE LIBRARY =====================
+interface LegacyRule {
+  rule: PN;
+  score: number;      // best ESR that earned it
+  universe: number;   // which universe it came from
+}
+
+const MAX_LEGACY = 6; // keep top N rules across all universes
+
+function mergeLegacy(existing: LegacyRule[], incoming: LegacyRule[]): LegacyRule[] {
+  const all = [...existing, ...incoming];
+  all.sort((a, b) => b.score - a.score);
+  // deduplicate by formula
+  const seen = new Set<string>();
+  const deduped: LegacyRule[] = [];
+  for (const lr of all) {
+    const key = descNode(lr.rule);
+    if (!seen.has(key)) { seen.add(key); deduped.push(lr); }
+  }
+  return deduped.slice(0, MAX_LEGACY);
+}
+
 // ===================== COMPONENT =====================
 interface VisStats {
+  universe: number;
   generation: number;
   SI: number; ESR: number; ED: number;
   Ep: number; Ek: number; Et: number;
   meanSpeed: number; energyRatio: number;
   phiFormula: string;
+  legacyCount: number;
+  legacySeeded: boolean;
 }
 
 function Pill({ label, value, color = "text-gray-100" }: { label: string; value: string; color?: string }) {
@@ -232,27 +257,69 @@ export default function UniverseSimulation() {
   const runningRef = useRef(true);
   const tickRef = useRef(0);
   const genRef = useRef(0);
+  const universeRef = useRef(0);
   const frameRef = useRef(0);
   const popRef = useRef<SubLat[]>([]);
   const esrScoresRef = useRef<number[]>([]);
   const combinedRef = useRef<Float32Array>(new Float32Array(N));
+  const legacyRef = useRef<LegacyRule[]>([]);
+  const bestEsrThisUniverseRef = useRef(0);
+  const bestRuleThisUniverseRef = useRef<PN>(mkNode());
 
   const [running, setRunning] = useState(true);
   const [stats, setStats] = useState<VisStats>({
-    generation: 0, SI: 100, ESR: 0, ED: 0, Ep: 0, Ek: 0, Et: 0,
+    universe: 1, generation: 0, SI: 100, ESR: 0, ED: 0, Ep: 0, Ek: 0, Et: 0,
     meanSpeed: 0, energyRatio: 0, phiFormula: "initializing…",
+    legacyCount: 0, legacySeeded: false,
   });
 
-  const resetSim = useCallback(() => {
-    popRef.current = Array.from({ length: POP_SIZE }, mkSubLat);
+  const resetSim = useCallback((isFirst = false) => {
+    // Save best rule from the current universe into the legacy library
+    if (!isFirst && bestEsrThisUniverseRef.current > 0) {
+      const incoming: LegacyRule[] = [{
+        rule: bestRuleThisUniverseRef.current,
+        score: bestEsrThisUniverseRef.current,
+        universe: universeRef.current,
+      }];
+      legacyRef.current = mergeLegacy(legacyRef.current, incoming);
+    }
+
+    const legacy = legacyRef.current;
+    const seeded = legacy.length > 0 && !isFirst;
+
+    // Build new population: mix legacy-seeded and fresh random sublattices
+    const newPop: SubLat[] = [];
+    if (seeded && legacy.length > 0) {
+      // First 2 slots: fresh sublattices seeded with top legacy rules (mutated)
+      for (let i = 0; i < Math.min(2, legacy.length); i++) {
+        const sub = mkSubLat();
+        sub.rules = [mutNode(legacy[i].rule, 0.1), mkNode()]; // mostly inherited, lightly mutated
+        newPop.push(sub);
+      }
+    }
+    // Fill rest with purely random sublattices
+    while (newPop.length < POP_SIZE) newPop.push(mkSubLat());
+
+    popRef.current = newPop;
     esrScoresRef.current = new Array(POP_SIZE).fill(0);
     combinedRef.current = new Float32Array(N);
     tickRef.current = 0;
     genRef.current = 0;
-    setStats(s => ({ ...s, generation: 0, ESR: 0 }));
+    bestEsrThisUniverseRef.current = 0;
+    bestRuleThisUniverseRef.current = mkNode();
+    universeRef.current += 1;
+
+    setStats(s => ({
+      ...s,
+      universe: universeRef.current,
+      generation: 0,
+      ESR: 0,
+      legacyCount: legacy.length,
+      legacySeeded: seeded,
+    }));
   }, []);
 
-  useEffect(() => { resetSim(); }, [resetSim]);
+  useEffect(() => { resetSim(true); }, [resetSim]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -275,6 +342,11 @@ export default function UniverseSimulation() {
             combinedRef.current = combined;
             bestFormula = descNode(sub.rules[0]);
           }
+          // Track best rule across this entire universe's lifetime
+          if (metrics.ESR > bestEsrThisUniverseRef.current) {
+            bestEsrThisUniverseRef.current = metrics.ESR;
+            bestRuleThisUniverseRef.current = sub.rules[0];
+          }
         }
 
         drawLattice(canvas, combinedRef.current);
@@ -295,14 +367,17 @@ export default function UniverseSimulation() {
 
         if (tickRef.current % 5 === 0 && bestMetrics) {
           const m = bestMetrics;
-          setStats({
+          setStats(s => ({
+            ...s,
+            universe: universeRef.current,
             generation: genRef.current,
             SI: m.SI, ESR: m.ESR, ED: m.ED,
             Ep: m.Ep, Ek: m.Ek, Et: m.Et,
             meanSpeed: m.meanSpeed,
             energyRatio: m.energyRatio,
             phiFormula: bestFormula,
-          });
+            legacyCount: legacyRef.current.length,
+          }));
         }
       }
       frameRef.current = requestAnimationFrame(loop);
@@ -349,10 +424,24 @@ export default function UniverseSimulation() {
             </div>
           )}
 
-          <div className="absolute top-3 left-3 bg-black/60 border border-gray-700 rounded-lg px-3 py-1.5 text-xs font-mono">
-            <span className="text-gray-400">Gen </span>
-            <span className="text-white font-bold">{stats.generation}</span>
-            <span className="text-gray-500 ml-2">pop {popRef.current.length}</span>
+          <div className="absolute top-3 left-3 flex flex-col gap-1.5">
+            <div className="bg-black/60 border border-gray-700 rounded-lg px-3 py-1.5 text-xs font-mono">
+              <span className="text-gray-400">Universe </span>
+              <span className="text-white font-bold">{stats.universe}</span>
+              <span className="text-gray-500 mx-1.5">·</span>
+              <span className="text-gray-400">Gen </span>
+              <span className="text-white font-bold">{stats.generation}</span>
+            </div>
+            {stats.legacySeeded && (
+              <div className="bg-amber-950/70 border border-amber-700/60 rounded-lg px-3 py-1 text-[10px] font-mono text-amber-300">
+                ⚡ {stats.legacyCount} inherited law{stats.legacyCount !== 1 ? "s" : ""} seeded
+              </div>
+            )}
+            {stats.legacyCount > 0 && !stats.legacySeeded && (
+              <div className="bg-black/50 border border-gray-700 rounded-lg px-3 py-1 text-[10px] font-mono text-gray-400">
+                📚 {stats.legacyCount} law{stats.legacyCount !== 1 ? "s" : ""} in library
+              </div>
+            )}
           </div>
 
           <div className="absolute bottom-3 left-0 right-0 flex justify-center px-4">
@@ -382,10 +471,10 @@ export default function UniverseSimulation() {
             <span className="text-xs text-gray-400 ml-1">[Space]</span>
           </button>
           <button
-            onClick={resetSim}
-            className="px-4 py-2 rounded text-sm font-medium bg-gray-700 hover:bg-gray-600 border border-gray-600 transition-all"
+            onClick={() => resetSim(false)}
+            className="px-4 py-2 rounded text-sm font-medium bg-amber-900/60 hover:bg-amber-800/60 border border-amber-700/50 text-amber-200 transition-all"
           >
-            ↺ New Universe
+            → Next Universe
           </button>
         </div>
 
