@@ -9,6 +9,16 @@ const OMEGA_DECAY = 0.97;
 
 type Mode = "inject" | "stabilize" | "chaos";
 
+interface Stats {
+  step: number;
+  totalEnergy: number;
+  avgField: number;
+  maxVal: number;
+  minVal: number;
+  positivePct: number;
+  omegaEnergy: number;
+}
+
 function phiRule(val: number): number {
   return Math.tanh(val) + 0.3 * Math.sin(val);
 }
@@ -78,6 +88,38 @@ function updateGrid(
   return [result, newOmega];
 }
 
+function computeStats(grid: Float32Array, omega: Float32Array, step: number): Stats {
+  const n = grid.length;
+  let sum = 0, sumAbs = 0, max = -Infinity, min = Infinity, pos = 0, omegaSum = 0;
+  for (let i = 0; i < n; i++) {
+    const v = grid[i];
+    sum += v;
+    sumAbs += Math.abs(v);
+    if (v > max) max = v;
+    if (v < min) min = v;
+    if (v > 0) pos++;
+    omegaSum += Math.abs(omega[i]);
+  }
+  return {
+    step,
+    totalEnergy: sumAbs,
+    avgField: sum / n,
+    maxVal: max,
+    minVal: min,
+    positivePct: (pos / n) * 100,
+    omegaEnergy: omegaSum,
+  };
+}
+
+function StatBox({ label, value, color }: { label: string; value: string; color?: string }) {
+  return (
+    <div className="flex flex-col items-center bg-gray-900 border border-gray-800 rounded px-3 py-2 min-w-0">
+      <span className={`text-sm font-mono font-semibold ${color ?? "text-gray-100"}`}>{value}</span>
+      <span className="text-xs text-gray-500 mt-0.5 text-center leading-tight">{label}</span>
+    </div>
+  );
+}
+
 export default function UniverseSimulation() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const gridRef = useRef<Float32Array>(createGrid(GRID_SIZE, randn));
@@ -86,9 +128,13 @@ export default function UniverseSimulation() {
   const mouseDownRef = useRef(false);
   const mousePosRef = useRef({ x: -1, y: -1 });
   const animFrameRef = useRef<number>(0);
+  const stepRef = useRef(0);
   const [mode, setMode] = useState<Mode>("inject");
   const [running, setRunning] = useState(true);
   const runningRef = useRef(true);
+  const [stats, setStats] = useState<Stats>({
+    step: 0, totalEnergy: 0, avgField: 0, maxVal: 0, minVal: 0, positivePct: 50, omegaEnergy: 0,
+  });
 
   const changeMode = useCallback((m: Mode) => {
     modeRef.current = m;
@@ -169,8 +215,14 @@ export default function UniverseSimulation() {
       const [newGrid, newOmega] = updateGrid(gridRef.current, omegaRef.current, GRID_SIZE);
       gridRef.current = newGrid;
       omegaRef.current = newOmega;
+      stepRef.current += 1;
 
       drawGrid(canvas);
+
+      if (stepRef.current % 6 === 0) {
+        setStats(computeStats(gridRef.current, omegaRef.current, stepRef.current));
+      }
+
       animFrameRef.current = requestAnimationFrame(loop);
     };
 
@@ -207,6 +259,8 @@ export default function UniverseSimulation() {
   const handleReset = useCallback(() => {
     gridRef.current = createGrid(GRID_SIZE, randn);
     omegaRef.current = new Float32Array(GRID_SIZE * GRID_SIZE);
+    stepRef.current = 0;
+    setStats({ step: 0, totalEnergy: 0, avgField: 0, maxVal: 0, minVal: 0, positivePct: 50, omegaEnergy: 0 });
   }, []);
 
   const togglePause = useCallback(() => {
@@ -231,10 +285,13 @@ export default function UniverseSimulation() {
     return () => window.removeEventListener("keydown", handleKey);
   }, [changeMode, togglePause]);
 
+  const avgColor = stats.avgField > 0.2 ? "text-red-400" : stats.avgField < -0.2 ? "text-blue-400" : "text-gray-100";
+  const balanceColor = stats.positivePct > 60 ? "text-red-400" : stats.positivePct < 40 ? "text-blue-400" : "text-green-400";
+
   return (
     <div className="flex flex-col items-center justify-center min-h-screen bg-gray-950 text-white select-none">
       <div className="w-full max-w-2xl px-4">
-        <div className="mb-4 text-center">
+        <div className="mb-3 text-center">
           <h1 className="text-2xl font-bold tracking-wide text-gray-100">Yunabi Mini Universe</h1>
           <p className="text-xs text-gray-500 mt-1">
             Phi field with memory feedback, noise, and entanglement — click or drag to interact
@@ -272,7 +329,16 @@ export default function UniverseSimulation() {
           )}
         </div>
 
-        <div className="mt-4 flex flex-col gap-3">
+        <div className="mt-3 grid grid-cols-3 gap-2 sm:grid-cols-6">
+          <StatBox label="Step" value={stats.step.toLocaleString()} />
+          <StatBox label="Total Energy" value={stats.totalEnergy.toFixed(1)} color="text-yellow-400" />
+          <StatBox label="Avg Field" value={stats.avgField.toFixed(3)} color={avgColor} />
+          <StatBox label="Max / Min" value={`${stats.maxVal.toFixed(2)} / ${stats.minVal.toFixed(2)}`} />
+          <StatBox label="Positive %" value={`${stats.positivePct.toFixed(1)}%`} color={balanceColor} />
+          <StatBox label="Ω Memory" value={stats.omegaEnergy.toFixed(1)} color="text-purple-400" />
+        </div>
+
+        <div className="mt-3 flex flex-col gap-2">
           <div className="flex gap-2 justify-center flex-wrap">
             {modeConfig.map(({ mode: m, label, key, color, description }) => (
               <button
@@ -305,22 +371,7 @@ export default function UniverseSimulation() {
             </button>
           </div>
 
-          <div className="grid grid-cols-3 gap-2 text-center text-xs text-gray-500 mt-1">
-            <div>
-              <div className="w-3 h-3 rounded-full bg-red-500 mx-auto mb-1" />
-              Positive field
-            </div>
-            <div>
-              <div className="w-3 h-3 rounded-full bg-blue-500 mx-auto mb-1" />
-              Negative field
-            </div>
-            <div>
-              <div className="w-3 h-3 rounded-full bg-gray-700 mx-auto mb-1" />
-              Neutral / zero
-            </div>
-          </div>
-
-          <div className="text-xs text-gray-600 text-center mt-1">
+          <div className="text-xs text-gray-600 text-center">
             α={ALPHA} β={BETA} γ={GAMMA} ωfb={OMEGA_FEEDBACK} ωdecay={OMEGA_DECAY} · grid {GRID_SIZE}×{GRID_SIZE}
           </div>
         </div>
