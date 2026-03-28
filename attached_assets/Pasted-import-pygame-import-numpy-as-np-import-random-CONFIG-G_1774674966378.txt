@@ -1,0 +1,109 @@
+import pygame
+import numpy as np
+import random
+
+# ===== CONFIG =====
+GRID_SIZE = 30
+CELL_SIZE = 20
+WIDTH = GRID_SIZE * CELL_SIZE
+HEIGHT = GRID_SIZE * CELL_SIZE
+
+ALPHA = 0.15   # phi influence
+BETA = 0.05    # noise
+GAMMA = 0.2    # observer smoothing
+OMEGA_FEEDBACK = 0.15  # memory feedback
+OMEGA_DECAY = 0.97     # memory decay
+
+# ===== INIT =====
+pygame.init()
+screen = pygame.display.set_mode((WIDTH, HEIGHT))
+pygame.display.set_caption("Yunabi Mini Universe")
+clock = pygame.time.Clock()
+
+# ===== LATTICE =====
+grid = np.random.randn(GRID_SIZE, GRID_SIZE)
+omega = np.zeros((GRID_SIZE, GRID_SIZE))  # memory field
+
+# ===== FUNCTIONS =====
+def phi_rule(state):
+    """Emergent rule (Phi)"""
+    return np.tanh(state) + 0.3*np.sin(state)
+
+def update(grid, omega):
+    """Update lattice with Phi, noise, entanglement, and Omega feedback"""
+    phi = phi_rule(grid)
+    noise = BETA * np.random.randn(*grid.shape)
+    new_grid = grid + ALPHA * phi + noise
+
+    # ===== MEMORY UPDATE (Omega) =====
+    omega = OMEGA_DECAY * omega + (1 - OMEGA_DECAY) * new_grid
+
+    # ===== MEMORY FEEDBACK =====
+    new_grid += OMEGA_FEEDBACK * omega
+
+    # ===== ENTANGLEMENT (smoothing with neighbors) =====
+    smooth = (np.roll(new_grid,1,0)+np.roll(new_grid,-1,0)+
+              np.roll(new_grid,1,1)+np.roll(new_grid,-1,1)) / 4
+    new_grid = (1-GAMMA)*new_grid + GAMMA*smooth
+
+    return new_grid, omega
+
+def draw(grid):
+    """Draw the grid with color mapping"""
+    screen.fill((0,0,0))
+    for x in range(GRID_SIZE):
+        for y in range(GRID_SIZE):
+            val = grid[x,y]
+            intensity = min(255, int(abs(val)*80))
+            if val > 0:
+                color = (intensity, 50, 50)
+            else:
+                color = (50, 50, intensity)
+            pygame.draw.rect(
+                screen,
+                color,
+                (x*CELL_SIZE, y*CELL_SIZE, CELL_SIZE, CELL_SIZE)
+            )
+
+# ===== GAME LOOP =====
+running = True
+mode = "inject"  # default observer mode
+
+while running:
+    for event in pygame.event.get():
+        if event.type == pygame.QUIT:
+            running = False
+
+        # ===== KEY CONTROLS =====
+        if event.type == pygame.KEYDOWN:
+            if event.key == pygame.K_1:
+                mode = "inject"
+            if event.key == pygame.K_2:
+                mode = "stabilize"
+            if event.key == pygame.K_3:
+                mode = "chaos"
+
+    # ===== MOUSE INTERACTION =====
+    if pygame.mouse.get_pressed()[0]:
+        mx, my = pygame.mouse.get_pos()
+        gx, gy = mx // CELL_SIZE, my // CELL_SIZE
+
+        if 0 <= gx < GRID_SIZE and 0 <= gy < GRID_SIZE:
+            if mode == "inject":
+                grid[gx,gy] += 2.0  # energy injection
+            elif mode == "stabilize":
+                grid[gx,gy] = np.sign(grid[gx,gy]) * 0.1  # collapse
+                omega[gx,gy] *= 0.2
+            elif mode == "chaos":
+                grid[gx,gy] += random.uniform(-3,3)
+
+    # ===== UPDATE GRID =====
+    grid, omega = update(grid, omega)
+
+    # ===== DRAW =====
+    draw(grid)
+
+    pygame.display.flip()
+    clock.tick(30)
+
+pygame.quit()

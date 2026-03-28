@@ -1,0 +1,31 @@
+kind = "web"
+previewPath = "/"
+title = "Yunabi Mini Universe"
+version = "1.0.0"
+id = "artifacts/yunabi-universe"
+router = "path"
+
+[[integratedSkills]]
+name = "react-vite"
+version = "1.0.0"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 21900
+
+[services.development]
+run = "pnpm --filter @workspace/yunabi-universe run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/yunabi-universe", "run", "build" ]
+publicDir = "artifacts/yunabi-universe/dist/public"
+serve = "static"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "21900"
+BASE_PATH = "/"
