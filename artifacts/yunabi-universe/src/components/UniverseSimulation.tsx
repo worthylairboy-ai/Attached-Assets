@@ -1,11 +1,14 @@
 import { useRef, useEffect, useState, useCallback } from "react";
 
 // ===================== CONSTANTS =====================
-const S = 6;               // lattice dimension (S×S×S cells)
-const N = S * S * S;       // total cells per sublattice
-const NUM_OBS = 2;         // observers per sublattice
-const POP_SIZE = 4;        // population size for evolution
-const TICKS_PER_GEN = 18;  // animation frames between evolutionary steps
+const S = 6;
+const N = S * S * S;
+const NUM_OBS = 2;
+const POP_SIZE = 4;
+const TICKS_PER_GEN = 18;
+const MAX_LEGACY = 6;
+const MAX_HISTORY = 30;
+const LS_KEY = "yunabi_legacy_v2";
 
 // ===================== PHI NODE (Genetic Programming) =====================
 type NT = "const" | "input" | "op" | "cond";
@@ -64,6 +67,41 @@ function descNode(n: PN, d = 0): string {
   }
   return `[${descNode(n.cond!, d + 1)}>0?${descNode(n.tr!, d + 1)}:${descNode(n.fl!, d + 1)}]`;
 }
+
+// ===================== PRESETS =====================
+interface Preset { label: string; desc: string; node: PN; }
+const PRESETS: Preset[] = [
+  {
+    label: "Identity",
+    desc: "φ(x) = x  — amplify current value with noise",
+    node: { t: "input" },
+  },
+  {
+    label: "Oscillator",
+    desc: "φ(x) = sin(x)  — wave-like cycling field",
+    node: { t: "op", op: "sin", l: { t: "input" } },
+  },
+  {
+    label: "Sigmoid",
+    desc: "φ(x) = tanh(x)  — smooth bounded activation",
+    node: { t: "op", op: "tanh", l: { t: "input" } },
+  },
+  {
+    label: "Wave·Field",
+    desc: "φ(x) = x·sin(x)  — amplitude-modulated oscillation",
+    node: { t: "op", op: "*", l: { t: "input" }, r: { t: "op", op: "sin", l: { t: "input" } } },
+  },
+  {
+    label: "Bifurcator",
+    desc: "φ(x) = x>0 ? sin(x) : tanh(x)  — different laws for each polarity",
+    node: { t: "cond", cond: { t: "input" }, tr: { t: "op", op: "sin", l: { t: "input" } }, fl: { t: "op", op: "tanh", l: { t: "input" } } },
+  },
+  {
+    label: "Double Wave",
+    desc: "φ(x) = sin(x+sin(x))  — self-modulated oscillation",
+    node: { t: "op", op: "sin", l: { t: "op", op: "+", l: { t: "input" }, r: { t: "op", op: "sin", l: { t: "input" } } } },
+  },
+];
 
 // ===================== SUBLATTICE =====================
 interface SubLat {
@@ -140,17 +178,14 @@ function stepSubLat(sub: SubLat): [Metrics, Float32Array] {
     sumAbs += Math.abs(v);
     temporalChange += Math.abs(v - sub.prevCombined[i]);
   }
-  // Spatial variety: std dev of absolute field values (rewards diversity, not saturation)
   const meanAbs = sumAbs / N;
   let variance = 0;
   for (let i = 0; i < N; i++) {
     const d = Math.abs(combined[i]) - meanAbs;
     variance += d * d;
   }
-  const spatialVariety = Math.sqrt(variance / N) / 10; // normalized 0-1 (std max ~10)
-  // Temporal change: how much the field changed from last tick (rewards active dynamics)
+  const spatialVariety = Math.sqrt(variance / N) / 10;
   const temporalRate = Math.min(1, (temporalChange / N) / 4);
-  // Edge density: fraction of cells that differ significantly from neighbours
   let edgeCells = 0;
   for (let x = 0; x < S; x++) {
     for (let y = 0; y < S; y++) {
@@ -164,13 +199,7 @@ function stepSubLat(sub: SubLat): [Metrics, Float32Array] {
     }
   }
   const edgeDensity = edgeCells / N;
-  // Composite complexity score — rewards structured, active, diverse fields
-  const complexity = Math.min(1,
-    spatialVariety * 0.4 +
-    temporalRate  * 0.3 +
-    edgeDensity   * 0.3
-  );
-  // Update prevCombined for next tick's temporal change calc
+  const complexity = Math.min(1, spatialVariety * 0.4 + temporalRate * 0.3 + edgeDensity * 0.3);
   sub.prevCombined.set(combined);
   let edSum = 0;
   for (let i = 0; i < N; i++) edSum += Math.abs(sub.obs[0][i] - sub.obs[NUM_OBS - 1][i]);
@@ -201,15 +230,12 @@ function mutateSub(sub: SubLat): SubLat {
 function drawLattice(canvas: HTMLCanvasElement, state: Float32Array) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
-
   ctx.fillStyle = "#02020f";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
-
   const TW = Math.floor(canvas.width / (S * 2.8));
   const TH = Math.floor(TW * 0.55);
   const cx = canvas.width / 2;
   const cy = canvas.height * 0.56;
-
   type Cell = { ix: number; iy: number; iz: number; val: number; depth: number };
   const cells: Cell[] = [];
   for (let x = 0; x < S; x++) {
@@ -221,21 +247,18 @@ function drawLattice(canvas: HTMLCanvasElement, state: Float32Array) {
     }
   }
   cells.sort((a, b) => a.depth - b.depth);
-
   for (const { ix, iy, iz, val } of cells) {
     const px = cx + (ix - iz) * TW;
     const py = cy + (ix + iz) * TH * 0.5 - iy * TH;
     const intensity = Math.min(1, Math.abs(val) / 6);
     const alpha = 0.2 + intensity * 0.8;
     const bright = Math.floor(50 + intensity * 205);
-
     ctx.beginPath();
     ctx.moveTo(px, py - TH * 0.5);
     ctx.lineTo(px + TW * 0.88, py);
     ctx.lineTo(px, py + TH * 0.5);
     ctx.lineTo(px - TW * 0.88, py);
     ctx.closePath();
-
     if (val > 0) {
       ctx.fillStyle = `rgba(${bright},${Math.floor(bright * 0.18)},${Math.floor(bright * 0.12)},${alpha})`;
     } else {
@@ -251,16 +274,13 @@ function drawLattice(canvas: HTMLCanvasElement, state: Float32Array) {
 // ===================== LEGACY RULE LIBRARY =====================
 interface LegacyRule {
   rule: PN;
-  score: number;      // best ESR that earned it
-  universe: number;   // which universe it came from
+  score: number;    // best complexity score that earned it
+  universe: number; // which universe it came from
 }
-
-const MAX_LEGACY = 6; // keep top N rules across all universes
 
 function mergeLegacy(existing: LegacyRule[], incoming: LegacyRule[]): LegacyRule[] {
   const all = [...existing, ...incoming];
   all.sort((a, b) => b.score - a.score);
-  // deduplicate by formula
   const seen = new Set<string>();
   const deduped: LegacyRule[] = [];
   for (const lr of all) {
@@ -268,6 +288,54 @@ function mergeLegacy(existing: LegacyRule[], incoming: LegacyRule[]): LegacyRule
     if (!seen.has(key)) { seen.add(key); deduped.push(lr); }
   }
   return deduped.slice(0, MAX_LEGACY);
+}
+
+function saveLegacy(legacy: LegacyRule[]) {
+  try { localStorage.setItem(LS_KEY, JSON.stringify(legacy)); } catch {}
+}
+
+function loadLegacy(): LegacyRule[] {
+  try {
+    const raw = localStorage.getItem(LS_KEY);
+    if (raw) return JSON.parse(raw) as LegacyRule[];
+  } catch {}
+  return [];
+}
+
+// ===================== SPARKLINE =====================
+function SparkLine({ data }: { data: number[] }) {
+  if (data.length < 2) return (
+    <p className="text-[10px] text-gray-600 text-center py-2">Run more universes to see the trend</p>
+  );
+  const W = 400, H = 52, pad = 6;
+  const min = Math.min(...data);
+  const max = Math.max(...data, min + 0.01);
+  const xs = data.map((_, i) => pad + (i / (data.length - 1)) * (W - pad * 2));
+  const ys = data.map(v => H - pad - ((v - min) / (max - min)) * (H - pad * 2));
+  const points = xs.map((x, i) => `${x.toFixed(1)},${ys[i].toFixed(1)}`).join(" ");
+  const lastY = ys[ys.length - 1];
+  const lastX = xs[xs.length - 1];
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} className="w-full" style={{ height: H }}>
+      <defs>
+        <linearGradient id="spark-fill" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#34d399" stopOpacity="0.25" />
+          <stop offset="100%" stopColor="#34d399" stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      <polygon
+        points={`${xs[0]},${H} ${points} ${lastX},${H}`}
+        fill="url(#spark-fill)"
+      />
+      <polyline points={points} fill="none" stroke="#34d399" strokeWidth="1.5" strokeLinejoin="round" />
+      {data.map((_, i) => (
+        <circle key={i} cx={xs[i]} cy={ys[i]} r="2.5" fill="#34d399" opacity="0.8" />
+      ))}
+      <text x={pad} y={H - 1} fontSize="8" fill="#6b7280">U1</text>
+      <text x={W - pad} y={H - 1} fontSize="8" fill="#6b7280" textAnchor="end">U{data.length}</text>
+      <text x={lastX + 4} y={lastY + 3} fontSize="8" fill="#34d399">{(data[data.length - 1] * 100).toFixed(0)}%</text>
+    </svg>
+  );
 }
 
 // ===================== COMPONENT =====================
@@ -303,10 +371,14 @@ export default function UniverseSimulation() {
   const esrScoresRef = useRef<number[]>([]);
   const combinedRef = useRef<Float32Array>(new Float32Array(N));
   const legacyRef = useRef<LegacyRule[]>([]);
-  const bestEsrThisUniverseRef = useRef(0);
+  const bestComplexityThisUniverseRef = useRef(0);
   const bestRuleThisUniverseRef = useRef<PN>(mkNode());
 
   const [running, setRunning] = useState(true);
+  const [showLibrary, setShowLibrary] = useState(false);
+  const [showPresets, setShowPresets] = useState(false);
+  const [librarySnapshot, setLibrarySnapshot] = useState<LegacyRule[]>([]);
+  const [universeHistory, setUniverseHistory] = useState<number[]>([]);
   const [stats, setStats] = useState<VisStats>({
     universe: 1, generation: 0, SI: 100, ESR: 0, ED: 0, Ep: 0, Ek: 0, Et: 0,
     meanSpeed: 0, energyRatio: 0, complexity: 0, phiFormula: "initializing…",
@@ -314,30 +386,29 @@ export default function UniverseSimulation() {
   });
 
   const resetSim = useCallback((isFirst = false) => {
-    // Save best rule from the current universe into the legacy library
-    if (!isFirst && bestEsrThisUniverseRef.current > 0) {
+    if (!isFirst && bestComplexityThisUniverseRef.current > 0) {
       const incoming: LegacyRule[] = [{
         rule: bestRuleThisUniverseRef.current,
-        score: bestEsrThisUniverseRef.current,
+        score: bestComplexityThisUniverseRef.current,
         universe: universeRef.current,
       }];
       legacyRef.current = mergeLegacy(legacyRef.current, incoming);
+      saveLegacy(legacyRef.current);
+      // Record peak complexity for this universe in history
+      setUniverseHistory(h => [...h.slice(-MAX_HISTORY + 1), bestComplexityThisUniverseRef.current]);
     }
 
     const legacy = legacyRef.current;
     const seeded = legacy.length > 0 && !isFirst;
 
-    // Build new population: mix legacy-seeded and fresh random sublattices
     const newPop: SubLat[] = [];
     if (seeded && legacy.length > 0) {
-      // First 2 slots: fresh sublattices seeded with top legacy rules (mutated)
       for (let i = 0; i < Math.min(2, legacy.length); i++) {
         const sub = mkSubLat();
-        sub.rules = [mutNode(legacy[i].rule, 0.1), mkNode()]; // mostly inherited, lightly mutated
+        sub.rules = [mutNode(legacy[i].rule, 0.1), mkNode()];
         newPop.push(sub);
       }
     }
-    // Fill rest with purely random sublattices
     while (newPop.length < POP_SIZE) newPop.push(mkSubLat());
 
     popRef.current = newPop;
@@ -345,21 +416,31 @@ export default function UniverseSimulation() {
     combinedRef.current = new Float32Array(N);
     tickRef.current = 0;
     genRef.current = 0;
-    bestEsrThisUniverseRef.current = 0;
+    bestComplexityThisUniverseRef.current = 0;
     bestRuleThisUniverseRef.current = mkNode();
     universeRef.current += 1;
 
+    setLibrarySnapshot([...legacyRef.current]);
     setStats(s => ({
       ...s,
       universe: universeRef.current,
       generation: 0,
       ESR: 0,
+      complexity: 0,
       legacyCount: legacy.length,
       legacySeeded: seeded,
     }));
   }, []);
 
-  useEffect(() => { resetSim(true); }, [resetSim]);
+  // On mount: restore persisted legacy library, then start
+  useEffect(() => {
+    const saved = loadLegacy();
+    if (saved.length > 0) {
+      legacyRef.current = saved;
+      setLibrarySnapshot(saved);
+    }
+    resetSim(true);
+  }, [resetSim]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -369,37 +450,32 @@ export default function UniverseSimulation() {
       if (runningRef.current && popRef.current.length > 0) {
         tickRef.current++;
 
-        let bestESR = -1, bestMetrics: Metrics | null = null, bestFormula = "";
+        let bestC = -1, bestMetrics: Metrics | null = null, bestFormula = "";
 
         for (let i = 0; i < popRef.current.length; i++) {
           const sub = popRef.current[i];
           const [metrics, combined] = stepSubLat(sub);
-          // EMA score uses COMPLEXITY — rewards rich patterns, not raw saturation
           esrScoresRef.current[i] = (esrScoresRef.current[i] ?? 0) * 0.9 + metrics.complexity * 0.1;
-          if (metrics.complexity > bestESR) {
-            bestESR = metrics.complexity;
+          if (metrics.complexity > bestC) {
+            bestC = metrics.complexity;
             bestMetrics = metrics;
             combinedRef.current = combined;
             bestFormula = descNode(sub.rules[0]);
           }
-          // Track best rule across this entire universe's lifetime
-          if (metrics.complexity > bestEsrThisUniverseRef.current) {
-            bestEsrThisUniverseRef.current = metrics.complexity;
+          if (metrics.complexity > bestComplexityThisUniverseRef.current) {
+            bestComplexityThisUniverseRef.current = metrics.complexity;
             bestRuleThisUniverseRef.current = sub.rules[0];
           }
         }
 
         drawLattice(canvas, combinedRef.current);
 
-        // Evolution step
         if (tickRef.current % TICKS_PER_GEN === 0) {
           const scored = popRef.current.map((sub, i) => [sub, esrScoresRef.current[i]] as [SubLat, number]);
           scored.sort((a, b) => b[1] - a[1]);
           const survivors = scored.slice(0, 2).map(s => s[0]);
           const newPop: SubLat[] = [...survivors];
-          for (const s of survivors) {
-            newPop.push(mutateSub(s));
-          }
+          for (const s of survivors) newPop.push(mutateSub(s));
           popRef.current = newPop;
           esrScoresRef.current = new Array(newPop.length).fill(0);
           genRef.current++;
@@ -439,12 +515,30 @@ export default function UniverseSimulation() {
     return () => window.removeEventListener("keydown", h);
   }, [togglePause]);
 
+  const injectPreset = useCallback((node: PN) => {
+    const sub = mkSubLat();
+    sub.rules = [node, mkNode()];
+    if (popRef.current.length > 0) {
+      popRef.current[0] = sub;
+      esrScoresRef.current[0] = 0;
+    }
+    setShowPresets(false);
+  }, []);
+
+  const clearLibrary = useCallback(() => {
+    legacyRef.current = [];
+    saveLegacy([]);
+    setLibrarySnapshot([]);
+    setUniverseHistory([]);
+    setStats(s => ({ ...s, legacyCount: 0, legacySeeded: false }));
+  }, []);
+
   const esrColor = stats.ESR > 60 ? "text-red-400" : stats.ESR > 30 ? "text-yellow-400" : "text-green-400";
   const siColor = stats.SI > 80 ? "text-green-400" : stats.SI > 50 ? "text-yellow-400" : "text-red-400";
   const complexityColor = stats.complexity > 0.6 ? "text-emerald-400" : stats.complexity > 0.3 ? "text-lime-400" : "text-gray-400";
 
   return (
-    <div className="flex flex-col items-center justify-center min-h-screen bg-gray-950 text-white select-none p-4">
+    <div className="flex flex-col items-center justify-start min-h-screen bg-gray-950 text-white select-none p-4 pb-8">
       <div className="w-full max-w-2xl">
         <div className="mb-3 text-center">
           <h1 className="text-xl font-bold tracking-wide text-gray-100">Yunabi V78+ Hybrid Universe</h1>
@@ -453,6 +547,7 @@ export default function UniverseSimulation() {
           </p>
         </div>
 
+        {/* Canvas */}
         <div
           className="relative w-full rounded-xl overflow-hidden border border-gray-800 shadow-2xl"
           style={{ aspectRatio: "1 / 1" }}
@@ -492,7 +587,7 @@ export default function UniverseSimulation() {
           </div>
         </div>
 
-        {/* Physics stats */}
+        {/* Stats pills */}
         <div className="mt-3 grid grid-cols-3 sm:grid-cols-6 gap-2">
           <Pill label="Complexity" value={`${(stats.complexity * 100).toFixed(1)}%`} color={complexityColor} />
           <Pill label="ESR %" value={`${stats.ESR.toFixed(1)}%`} color={esrColor} />
@@ -503,7 +598,7 @@ export default function UniverseSimulation() {
         </div>
 
         {/* Controls */}
-        <div className="mt-3 flex gap-2 justify-center">
+        <div className="mt-3 flex flex-wrap gap-2 justify-center">
           <button
             onClick={togglePause}
             className="px-4 py-2 rounded text-sm font-medium bg-gray-700 hover:bg-gray-600 border border-gray-600 transition-all"
@@ -517,6 +612,78 @@ export default function UniverseSimulation() {
           >
             → Next Universe
           </button>
+          <button
+            onClick={() => { setShowPresets(p => !p); setShowLibrary(false); }}
+            className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showPresets ? "bg-violet-800 border-violet-600 text-violet-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}
+          >
+            ⚗ Inject Rule
+          </button>
+          <button
+            onClick={() => { setShowLibrary(l => !l); setShowPresets(false); }}
+            className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showLibrary ? "bg-blue-900 border-blue-600 text-blue-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}
+          >
+            📚 Library {librarySnapshot.length > 0 ? `(${librarySnapshot.length})` : ""}
+          </button>
+        </div>
+
+        {/* Preset injection panel */}
+        {showPresets && (
+          <div className="mt-3 bg-gray-900 border border-violet-900/50 rounded-xl p-3">
+            <p className="text-xs text-gray-400 mb-2 font-mono">Choose a law to inject into the first population slot:</p>
+            <div className="flex flex-col gap-1.5">
+              {PRESETS.map(p => (
+                <button
+                  key={p.label}
+                  onClick={() => injectPreset(p.node)}
+                  className="text-left px-3 py-2 rounded-lg bg-gray-800 hover:bg-violet-900/40 border border-gray-700 hover:border-violet-700 transition-all"
+                >
+                  <span className="text-xs font-bold text-violet-300">{p.label}</span>
+                  <span className="text-[10px] text-gray-500 block mt-0.5 font-mono">{p.desc}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Library panel */}
+        {showLibrary && (
+          <div className="mt-3 bg-gray-900 border border-blue-900/50 rounded-xl p-3">
+            <div className="flex items-center justify-between mb-2">
+              <p className="text-xs text-gray-400 font-mono">Inherited law library — persists across page reloads</p>
+              {librarySnapshot.length > 0 && (
+                <button onClick={clearLibrary} className="text-[10px] text-red-500 hover:text-red-400 border border-red-900/50 hover:border-red-700 rounded px-2 py-0.5 transition-all">
+                  Clear
+                </button>
+              )}
+            </div>
+            {librarySnapshot.length === 0 ? (
+              <p className="text-[10px] text-gray-600 text-center py-3">No laws saved yet — run a universe and click → Next Universe</p>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                {librarySnapshot.map((lr, i) => (
+                  <div key={i} className="flex items-center justify-between bg-gray-800 rounded-lg px-3 py-2 border border-gray-700">
+                    <div>
+                      <span className="text-[10px] text-gray-500">#{i + 1} · Universe {lr.universe} · </span>
+                      <span className="text-[10px] text-emerald-400">{(lr.score * 100).toFixed(1)}% complexity</span>
+                      <p className="text-xs font-mono text-purple-300 mt-0.5">φ(x) = {descNode(lr.rule)}</p>
+                    </div>
+                    <button
+                      onClick={() => { injectPreset(lr.rule); setShowLibrary(false); }}
+                      className="text-[10px] text-blue-400 hover:text-blue-300 border border-blue-900/50 hover:border-blue-700 rounded px-2 py-1 ml-2 transition-all whitespace-nowrap"
+                    >
+                      Inject
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Complexity history graph */}
+        <div className="mt-3 bg-gray-900/60 border border-gray-800 rounded-xl px-3 pt-2 pb-1">
+          <p className="text-[10px] text-gray-500 mb-1 font-mono">Complexity trend across universes</p>
+          <SparkLine data={universeHistory} />
         </div>
 
         {/* Legend */}
@@ -528,7 +695,7 @@ export default function UniverseSimulation() {
         </div>
 
         <div className="text-[10px] text-gray-700 text-center mt-2">
-          {S}³={N} cells · {NUM_OBS} observers · {POP_SIZE} pop · evolves every {TICKS_PER_GEN} ticks
+          {S}³={N} cells · {NUM_OBS} observers · {POP_SIZE} pop · evolves every {TICKS_PER_GEN} ticks · library persists across reloads
         </div>
       </div>
     </div>
