@@ -1,0 +1,243 @@
+# ===== Colab-Friendly Super-Yunabi V78+ Hybrid Universe =====
+import torch, random, numpy as np, json, os, time
+from datetime import datetime
+import matplotlib.pyplot as plt
+
+# ===== CONFIG =====
+SIZE = 5
+SUB_SIZE = 3
+NUM_OBSERVERS = 2
+STEPS = 5
+POPULATION = 2
+LATTICES = 2
+PRUNE_LIMIT = 100
+OMEGA_FILE = "omega_colab.json"
+EXPERIMENT_FILE = "experiments_colab.json"
+DISCOVERY_FILE = "physics_report.json"
+
+NODE_TYPES = ['const','input','op','cond']
+OPERATORS = ['+','-','*','/','tanh','sin']
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# ===== META-Φ NODE =====
+class PhiNode:
+    def __init__(self,node_type=None):
+        self.node_type=node_type or random.choice(NODE_TYPES)
+        if self.node_type=='const': self.value=random.uniform(-1,1)
+        elif self.node_type=='input': self.index=None
+        elif self.node_type=='op':
+            self.op=random.choice(OPERATORS)
+            self.left=PhiNode(random.choice(['input','const','op']))
+            self.right=PhiNode(random.choice(['input','const','op']))
+        elif self.node_type=='cond':
+            self.condition=PhiNode(random.choice(['input','const','op']))
+            self.true_branch=PhiNode(random.choice(['input','const','op']))
+            self.false_branch=PhiNode(random.choice(['input','const','op']))
+    def evaluate(self,state):
+        state=state.to(device)
+        if self.node_type=='const': return torch.full_like(state,self.value)
+        elif self.node_type=='input': return state
+        elif self.node_type=='op':
+            l=self.left.evaluate(state); r=self.right.evaluate(state)
+            if self.op=='+': return l+r
+            elif self.op=='-': return l-r
+            elif self.op=='*': return l*r
+            elif self.op=='/': return l/(r+1e-6)
+            elif self.op=='tanh': return torch.tanh(l)
+            elif self.op=='sin': return torch.sin(l)
+        elif self.node_type=='cond':
+            cond=self.condition.evaluate(state)
+            return torch.where(cond>0,self.true_branch.evaluate(state),self.false_branch.evaluate(state))
+    def mutate(self,rate=0.2):
+        if random.random()<rate: self.__init__()
+        else:
+            if self.node_type=='op': self.left.mutate(rate); self.right.mutate(rate)
+            elif self.node_type=='cond': self.condition.mutate(rate); self.true_branch.mutate(rate); self.false_branch.mutate(rate)
+
+# ===== SUB-LATTICE =====
+class SubLattice:
+    def __init__(self,size=SUB_SIZE):
+        self.size=size
+        self.alpha=random.uniform(0.05,0.3)
+        self.beta=random.uniform(0.1,0.5)
+        self.gamma=random.uniform(0.3,0.8)
+        self.Theta=random.uniform(2.0,3.0)
+        self.lattice=torch.randn(size,size,size,device=device)
+        self.obs=torch.stack([self.lattice.clone() for _ in range(NUM_OBSERVERS)],dim=0)
+        self.phi_rules=[PhiNode() for _ in range(2)]
+        self.omega={}
+        # Particle metrics
+        self.mass=torch.abs(torch.randn(size,size,size,device=device))
+        self.momentum=torch.zeros(size,size,size,device=device)
+        self.force=torch.zeros(size,size,size,device=device)
+
+    def phi_apply(self,state,phi_perf=None):
+        if phi_perf:
+            weights=[np.mean(phi_perf.get(id(r),[1e-6]))+1e-6 for r in self.phi_rules]
+            total=sum(weights); weights=[w/total for w in weights]
+            rule=random.choices(self.phi_rules,weights=weights)[0]
+        else:
+            rule=random.choice(self.phi_rules)
+        return rule.evaluate(state), rule
+
+    def entangle(self):
+        for i in range(NUM_OBSERVERS):
+            for j in range(i+1,NUM_OBSERVERS):
+                overlap=0.5*(self.obs[i]+self.obs[j])
+                self.obs[i]+=self.gamma*(overlap-self.obs[i])
+                self.obs[j]+=self.gamma*(overlap-self.obs[j])
+
+    def metrics(self,combined):
+        SI=((combined.abs()<5).float().mean().item())*100
+        ESR=((combined.abs()>self.Theta).float().mean().item())*100
+        ED=self.obs.mean(dim=(1,2,3)).std().item() if NUM_OBSERVERS>1 else 0
+        # Energy calculations
+        Ep=(0.5*self.mass*(self.momentum**2)).mean().item()
+        Ek=(0.5*self.mass*(self.momentum**2)).mean().item() # simplified kinetic energy
+        Et=Ep+Ek
+        MeanDist=(self.obs.diff(dim=0).abs().mean().item())
+        MeanSpeed=(self.momentum.abs().mean().item())
+        MeanEnergyRatio=Ek/Et if Et>0 else 0
+        return SI,ESR,ED,Ep,Ek,Et,MeanDist,MeanSpeed,MeanEnergyRatio
+
+    def adapt(self,SI,ESR,ED,meta_weights=None):
+        meta_weights = meta_weights or {'novelty':1.0,'stability':1.0}
+        self.alpha*=meta_weights.get('novelty',1.0)
+        self.gamma*=meta_weights.get('stability',1.0)
+        self.beta*=np.exp(-0.01*ESR)
+
+    def update_memory(self,combined):
+        mask=(combined.abs()>self.Theta).cpu().numpy()
+        key=str(datetime.now())
+        self.omega[key]=mask.tolist()
+        if len(self.omega)>PRUNE_LIMIT:
+            oldest=list(self.omega.keys())[0]; self.omega.pop(oldest)
+
+    def run(self,phi_perf=None,meta_weights=None):
+        best_ESR=0
+        used_rules=[]
+        for _ in range(STEPS):
+            phi_vals=[]
+            for k in range(NUM_OBSERVERS):
+                val, rule=self.phi_apply(self.obs[k],phi_perf)
+                phi_vals.append(val)
+                used_rules.append(rule)
+            phi_vals=torch.stack(phi_vals)
+            noise=self.beta*torch.randn_like(self.obs)
+            self.obs=self.obs+self.alpha*phi_vals+noise
+            self.entangle()
+            combined=self.obs.mean(0)
+            SI,ESR,ED,Ep,Ek,Et,MeanDist,MeanSpeed,MeanEnergyRatio=self.metrics(combined)
+            self.adapt(SI,ESR,ED,meta_weights)
+            self.update_memory(combined)
+            best_ESR=max(best_ESR,ESR)
+            if phi_perf:
+                for r in used_rules: phi_perf.setdefault(id(r),[]).append(ESR)
+        return best_ESR, combined, Ep, Ek, Et, MeanDist, MeanSpeed, MeanEnergyRatio
+
+# ===== LATTICE =====
+class Lattice:
+    def __init__(self):
+        self.subs=[SubLattice() for _ in range(2)]
+        self.omega={}
+
+    def run(self,phi_perf=None,meta_weights=None,comm_rules=None):
+        best_total=0; combined_total=None
+        Ep_total=Ek_total=Et_total=MeanDist_total=MeanSpeed_total=MeanEnergyRatio_total=0
+        if comm_rules:
+            for sub in self.subs:
+                if random.random()<0.5:
+                    sub.phi_rules.extend(random.sample(comm_rules,min(len(comm_rules),1)))
+        for sub in self.subs:
+            ESR,combined,Ep,Ek,Et,MeanDist,MeanSpeed,MeanEnergyRatio=sub.run(phi_perf,meta_weights)
+            if ESR>best_total: best_total=ESR; combined_total=combined
+            self.omega.update(sub.omega)
+            Ep_total+=Ep; Ek_total+=Ek; Et_total+=Et
+            MeanDist_total+=MeanDist; MeanSpeed_total+=MeanSpeed; MeanEnergyRatio_total+=MeanEnergyRatio
+        # average
+        n=len(self.subs)
+        return best_total, combined_total, Ep_total/n, Ek_total/n, Et_total/n, MeanDist_total/n, MeanSpeed_total/n, MeanEnergyRatio_total/n
+
+    def broadcast_top_rules(self):
+        top_rules=[]
+        for sub in self.subs:
+            top_rules.extend(sub.phi_rules[:1])
+        return top_rules
+
+# ===== EVOLUTION ENGINE =====
+class EvolutionEngine:
+    def __init__(self,population_size=POPULATION):
+        self.population_size=population_size
+    def random_config(self):
+        return [SubLattice() for _ in range(2)]
+    def mutate(self,config):
+        new_config=[]
+        for sub in config:
+            for rule in sub.phi_rules: rule.mutate()
+            if random.random()<0.3: sub.phi_rules.append(PhiNode())
+            new_config.append(sub)
+        return new_config
+
+# ===== VISUALIZATION =====
+def visualize_lattice(lattice_state,gen=0,agent=0):
+    lattice_state=lattice_state.cpu()
+    fig=plt.figure()
+    ax=fig.add_subplot(111,projection='3d')
+    x,y,z=np.where(lattice_state.abs().numpy()>1)
+    ax.scatter(x,y,z,c='blue',marker='o',alpha=0.6)
+    ax.set_title(f'Gen {gen} Agent {agent}')
+    plt.show(block=False); plt.pause(0.05); plt.close()
+
+# ===== MAIN LOOP =====
+if __name__=="__main__":
+    lattices=[Lattice() for _ in range(LATTICES)]
+    evo=EvolutionEngine()
+    population=[evo.random_config() for _ in range(POPULATION)]
+    generation=0
+
+    omega_memory={}; experiments={}; physics_report={}
+
+    if os.path.exists(OMEGA_FILE): omega_memory=json.load(open(OMEGA_FILE))
+    if os.path.exists(EXPERIMENT_FILE): experiments=json.load(open(EXPERIMENT_FILE))
+    if os.path.exists(DISCOVERY_FILE): physics_report=json.load(open(DISCOVERY_FILE))
+
+    phi_perf={}; meta_weights={'novelty':1.05,'stability':0.98}
+
+    for generation in range(50):
+        print(f"\n======= GENERATION {generation} =======")
+        comm_rules=[]
+        for lat in lattices: comm_rules.extend(lat.broadcast_top_rules())
+        results=[]
+        for i,config in enumerate(population):
+            lattice=random.choice(lattices)
+            ESR,combined,Ep,Ek,Et,MeanDist,MeanSpeed,MeanEnergyRatio=lattice.run(phi_perf,meta_weights,comm_rules)
+            visualize_lattice(combined,generation,i)
+            print(f"Agent {i} | ESR:{ESR:.2f} | Ep:{Ep:.2f} Ek:{Ek:.2f} Et:{Et:.2f} | "
+                  f"MeanDist:{MeanDist:.2f} MeanSpeed:{MeanSpeed:.2f} MeanEnergyRatio:{MeanEnergyRatio:.2f}")
+            results.append((config,ESR,Ep,Ek,Et,MeanDist,MeanSpeed,MeanEnergyRatio))
+        results.sort(key=lambda x:x[1],reverse=True)
+        best=results[:2]
+        experiments[str(datetime.now())]=best
+        json.dump(experiments,open(EXPERIMENT_FILE,"w"),indent=2)
+        for lattice in lattices: omega_memory.update(lattice.omega)
+        json.dump(omega_memory,open(OMEGA_FILE,"w"),indent=2)
+        # --- Physics Discovery ---
+        # Track emergent constants
+        avg_Ep=sum(r[2] for r in results)/len(results)
+        avg_Ek=sum(r[3] for r in results)/len(results)
+        avg_Et=sum(r[4] for r in results)/len(results)
+        avg_MeanDist=sum(r[5] for r in results)/len(results)
+        avg_MeanSpeed=sum(r[6] for r in results)/len(results)
+        avg_Ratio=sum(r[7] for r in results)/len(results)
+        physics_report[str(generation)]={'AvgEp':avg_Ep,'AvgEk':avg_Ek,'AvgEt':avg_Et,
+                                         'AvgDist':avg_MeanDist,'AvgSpeed':avg_MeanSpeed,
+                                         'AvgEnergyRatio':avg_Ratio}
+        json.dump(physics_report,open(DISCOVERY_FILE,"w"),indent=2)
+        # --- Evolve population ---
+        population=[]
+        for config,_ ,_,_,_,_,_,_ in best:
+            population.append(config)
+            population.append(evo.mutate(config))
+            population.append(evo.mutate(config))
+        time.sleep(0.5)
