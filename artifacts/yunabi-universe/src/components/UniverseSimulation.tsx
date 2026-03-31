@@ -6,20 +6,40 @@ const S = 6;
 const N = S * S * S;
 const NUM_OBS = 2;
 const POP_SIZE = 4;
-const TICKS_PER_GEN = 18;
-const MAX_LEGACY = 6;
+const TICKS_PER_GEN = 20;
+const MAX_LEGACY = 8;
 const MAX_HISTORY = 30;
-const LS_KEY = "yunabi_legacy_v2";
+const MAX_LAWS = 8;
+const LS_KEY = "yunabi_legacy_v3";
 const OFFSET = (S - 1) / 2;
+
+// Physics
+const OMEGA_DECAY = 0.88;    // memory field temporal decay rate
+const OMEGA_K = 0.25;        // memory → phi input coupling strength
+const MAX_DELTA = 2.5;       // causal speed limit (max state change per step)
+const NEIGHBOR_K = 0.14;     // spatial Laplacian coupling (field locality)
+
+// Law discovery
+const SIG_THRESHOLD = 0.22;  // invariant signature similarity threshold
+const LAW_MATCHES = 2;       // universe matches needed to confirm a law
+
+// Precomputed 6-connectivity neighbor list for every cell
+const NEIGHBORS: number[][] = Array.from({ length: N }, (_, i) => {
+  const x = Math.floor(i / (S * S)), y = Math.floor((i % (S * S)) / S), z = i % S;
+  const ns: number[] = [];
+  if (x > 0) ns.push((x - 1) * S * S + y * S + z);
+  if (x < S - 1) ns.push((x + 1) * S * S + y * S + z);
+  if (y > 0) ns.push(x * S * S + (y - 1) * S + z);
+  if (y < S - 1) ns.push(x * S * S + (y + 1) * S + z);
+  if (z > 0) ns.push(x * S * S + y * S + (z - 1));
+  if (z < S - 1) ns.push(x * S * S + y * S + (z + 1));
+  return ns;
+});
 
 // ===================== PHI NODE (Genetic Programming) =====================
 type NT = "const" | "input" | "op" | "cond";
 type Op = "+" | "-" | "*" | "/" | "tanh" | "sin";
-
-interface PN {
-  t: NT; val?: number; op?: Op;
-  l?: PN; r?: PN; cond?: PN; tr?: PN; fl?: PN;
-}
+interface PN { t: NT; val?: number; op?: Op; l?: PN; r?: PN; cond?: PN; tr?: PN; fl?: PN; }
 
 const OPS: Op[] = ["+", "-", "*", "/", "tanh", "sin"];
 const NTS: NT[] = ["const", "input", "op", "cond"];
@@ -70,25 +90,60 @@ function descNode(n: PN, d = 0): string {
 // ===================== PRESETS =====================
 interface Preset { label: string; desc: string; node: PN; }
 const PRESETS: Preset[] = [
-  { label: "Identity", desc: "φ(x) = x  — amplify with noise", node: { t: "input" } },
-  { label: "Oscillator", desc: "φ(x) = sin(x)  — wave cycling", node: { t: "op", op: "sin", l: { t: "input" } } },
-  { label: "Sigmoid", desc: "φ(x) = tanh(x)  — smooth bounded", node: { t: "op", op: "tanh", l: { t: "input" } } },
-  { label: "Wave·Field", desc: "φ(x) = x·sin(x)  — amplitude-modulated", node: { t: "op", op: "*", l: { t: "input" }, r: { t: "op", op: "sin", l: { t: "input" } } } },
-  { label: "Bifurcator", desc: "φ(x) = x>0 ? sin(x) : tanh(x)", node: { t: "cond", cond: { t: "input" }, tr: { t: "op", op: "sin", l: { t: "input" } }, fl: { t: "op", op: "tanh", l: { t: "input" } } } },
-  { label: "Double Wave", desc: "φ(x) = sin(x+sin(x))  — self-modulated", node: { t: "op", op: "sin", l: { t: "op", op: "+", l: { t: "input" }, r: { t: "op", op: "sin", l: { t: "input" } } } } },
+  { label: "Identity",    desc: "φ(x) = x  — linear amplification",   node: { t: "input" } },
+  { label: "Oscillator",  desc: "φ(x) = sin(x)  — wave cycling",       node: { t: "op", op: "sin", l: { t: "input" } } },
+  { label: "Sigmoid",     desc: "φ(x) = tanh(x)  — smooth bounded",    node: { t: "op", op: "tanh", l: { t: "input" } } },
+  { label: "Wave·Field",  desc: "φ(x) = x·sin(x)  — amplitude-mod",   node: { t: "op", op: "*", l: { t: "input" }, r: { t: "op", op: "sin", l: { t: "input" } } } },
+  { label: "Bifurcator",  desc: "φ(x) = x>0 ? sin(x) : tanh(x)",      node: { t: "cond", cond: { t: "input" }, tr: { t: "op", op: "sin", l: { t: "input" } }, fl: { t: "op", op: "tanh", l: { t: "input" } } } },
+  { label: "Double Wave", desc: "φ(x) = sin(x+sin(x))  — self-mod",   node: { t: "op", op: "sin", l: { t: "op", op: "+", l: { t: "input" }, r: { t: "op", op: "sin", l: { t: "input" } } } } },
 ];
 
+// ===================== INVARIANT SIGNATURES =====================
+interface InvariantSig {
+  meanAbs: number;      // mean |field| — energy density
+  energyRatio: number;  // Ek / Et — kinetic fraction
+  spatialOrder: number; // neighbor correlation — structural order [0,1]
+  stability: number;    // inverse temporal change rate — persistence [0,1]
+}
+
+function sigDistance(a: InvariantSig, b: InvariantSig): number {
+  const norm = (v: number, ref: number) => v / (Math.max(ref, 0.1));
+  const d1 = norm(a.meanAbs, Math.max(a.meanAbs, b.meanAbs)) - norm(b.meanAbs, Math.max(a.meanAbs, b.meanAbs));
+  const d2 = a.energyRatio - b.energyRatio;
+  const d3 = a.spatialOrder - b.spatialOrder;
+  const d4 = a.stability - b.stability;
+  return Math.sqrt(d1 * d1 + d2 * d2 + d3 * d3 + d4 * d4) / 2;
+}
+
+function sigLabel(sig: InvariantSig): string {
+  if (sig.spatialOrder > 0.65 && sig.stability > 0.65) return "Crystal Law";
+  if (sig.spatialOrder < 0.35 && sig.stability > 0.65) return "Plasma Law";
+  if (sig.energyRatio > 0.65 && sig.stability < 0.4)  return "Wave Law";
+  if (sig.energyRatio < 0.35 && sig.stability > 0.55) return "Static Law";
+  if (sig.spatialOrder > 0.5 && sig.energyRatio > 0.5) return "Vortex Law";
+  if (sig.meanAbs > 6)                                 return "Dense Law";
+  return "Emergent Law";
+}
+
 // ===================== SUBLATTICE =====================
+interface SigAcc { meanAbs: number; energyRatio: number; spatialOrder: number; stability: number; count: number; }
+
 interface SubLat {
   alpha: number; beta: number; gamma: number; theta: number;
-  obs: Float32Array[]; rules: PN[];
+  obs: Float32Array[];
+  omega: Float32Array;       // Ω memory field per cell
+  rules: PN[];
+  weights: number[];         // per-rule blending weights
   mass: Float32Array; momentum: Float32Array; prevCombined: Float32Array;
+  sigAcc: SigAcc;
 }
 
 interface Metrics {
   SI: number; ESR: number; ED: number;
   Ep: number; Ek: number; Et: number;
-  meanSpeed: number; energyRatio: number; complexity: number;
+  meanSpeed: number; energyRatio: number;
+  complexity: number; fitness: number;
+  sig: InvariantSig;
 }
 
 function randn(): number {
@@ -104,36 +159,81 @@ function mkSubLat(): SubLat {
   const mass = new Float32Array(N);
   for (let i = 0; i < N; i++) mass[i] = Math.abs(randn()) + 0.1;
   return {
-    alpha: 0.05 + Math.random() * 0.25, beta: 0.1 + Math.random() * 0.35,
-    gamma: 0.3 + Math.random() * 0.5, theta: 2.0 + Math.random(),
+    alpha: 0.05 + Math.random() * 0.25,
+    beta: 0.1 + Math.random() * 0.35,
+    gamma: 0.3 + Math.random() * 0.5,
+    theta: 2.0 + Math.random(),
     obs: Array.from({ length: NUM_OBS }, () => {
       const o = new Float32Array(N);
       for (let i = 0; i < N; i++) o[i] = base[i] + 0.1 * randn();
       return o;
     }),
-    rules: [mkNode(), mkNode()], mass, momentum: new Float32Array(N), prevCombined: new Float32Array(N),
+    omega: new Float32Array(N),
+    rules: [mkNode(), mkNode()],
+    weights: [0.7 + Math.random() * 0.3, 0.5 + Math.random() * 0.5],
+    mass, momentum: new Float32Array(N), prevCombined: new Float32Array(N),
+    sigAcc: { meanAbs: 0, energyRatio: 0, spatialOrder: 0, stability: 0, count: 0 },
   };
 }
 
 function stepSubLat(sub: SubLat): [Metrics, Float32Array] {
+  // ── Step each observer: locality + memory + multi-rule blend + causality clamp ──
   for (let k = 0; k < NUM_OBS; k++) {
-    const rule = sub.rules[Math.floor(Math.random() * sub.rules.length)];
     const obs = sub.obs[k];
+    const next = new Float32Array(N);
+
+    // Spatial Laplacian (nearest-neighbor coupling)
+    const laplacian = new Float32Array(N);
     for (let i = 0; i < N; i++) {
-      const phi = evalNode(rule, obs[i]);
-      obs[i] = Math.max(-20, Math.min(20, obs[i] + sub.alpha * phi + sub.beta * randn()));
+      let lap = 0;
+      for (const ni of NEIGHBORS[i]) lap += obs[ni] - obs[i];
+      laplacian[i] = lap / Math.max(NEIGHBORS[i].length, 1);
     }
+
+    for (let i = 0; i < N; i++) {
+      // Memory-augmented input: x̃ = x + k·Ω
+      const xMem = obs[i] + OMEGA_K * sub.omega[i];
+
+      // Weighted multi-rule blend: φ(x̃) = Σ wᵢ·φᵢ(x̃) / Σ wᵢ
+      let phi = 0, wSum = 0;
+      for (let r = 0; r < sub.rules.length; r++) {
+        const w = Math.max(0.01, sub.weights[r]);
+        phi += w * evalNode(sub.rules[r], xMem);
+        wSum += w;
+      }
+      phi /= wSum;
+
+      // Proposed update with spatial coupling and noise
+      const proposed = obs[i] + sub.alpha * phi + NEIGHBOR_K * laplacian[i] + sub.beta * randn();
+
+      // Finite propagation: causal clamp δ ∈ [-c, +c]
+      const delta = Math.max(-MAX_DELTA, Math.min(MAX_DELTA, proposed - obs[i]));
+      next[i] = Math.max(-20, Math.min(20, obs[i] + delta));
+    }
+    for (let i = 0; i < N; i++) obs[i] = next[i];
   }
+
+  // ── Update Ω memory field: Ω[i] = decay·Ω[i] + (1−decay)·x[i] ──
+  for (let i = 0; i < N; i++) {
+    const mean = sub.obs.reduce((s, o) => s + o[i], 0) / NUM_OBS;
+    sub.omega[i] = OMEGA_DECAY * sub.omega[i] + (1 - OMEGA_DECAY) * mean;
+  }
+
+  // ── Observer entanglement (pull toward consensus) ──
   for (let i = 0; i < N; i++) {
     const mean = sub.obs.reduce((s, o) => s + o[i], 0) / NUM_OBS;
     for (let k = 0; k < NUM_OBS; k++) sub.obs[k][i] += sub.gamma * (mean - sub.obs[k][i]);
   }
+
+  // ── Combined field ──
   const combined = new Float32Array(N);
   for (let i = 0; i < N; i++) {
     combined[i] = sub.obs.reduce((s, o) => s + o[i], 0) / NUM_OBS;
     sub.momentum[i] = 0.97 * sub.momentum[i] + 0.03 * combined[i];
   }
-  let stable = 0, excited = 0, Ek = 0, Ep = 0, sumAbs = 0, temporalChange = 0;
+
+  // ── Metrics ──
+  let stable = 0, excited = 0, Ek = 0, Ep = 0, sumAbs = 0, temporalChange = 0, spatialCorr = 0;
   for (let i = 0; i < N; i++) {
     const v = combined[i], m = sub.momentum[i];
     if (Math.abs(v) < 5) stable++;
@@ -143,49 +243,133 @@ function stepSubLat(sub: SubLat): [Metrics, Float32Array] {
     sumAbs += Math.abs(v);
     temporalChange += Math.abs(v - sub.prevCombined[i]);
   }
+  // Spatial autocorrelation: Σ v[i]·v[j] for all neighbor pairs
+  for (let i = 0; i < N; i++)
+    for (const ni of NEIGHBORS[i]) spatialCorr += combined[i] * combined[ni];
+
   const meanAbs = sumAbs / N;
   let variance = 0;
   for (let i = 0; i < N; i++) { const d = Math.abs(combined[i]) - meanAbs; variance += d * d; }
-  const spatialVariety = Math.sqrt(variance / N) / 10;
+  const spatialVariety = Math.min(1, Math.sqrt(variance / N) / 8);
   const temporalRate = Math.min(1, (temporalChange / N) / 4);
+
   let edgeCells = 0;
   for (let x = 0; x < S; x++) for (let y = 0; y < S; y++) for (let z = 0; z < S; z++) {
-    const idx = x * S * S + y * S + z; const v = combined[idx];
+    const idx = x * S * S + y * S + z, v = combined[idx];
     if (x > 0 && Math.abs(v - combined[(x - 1) * S * S + y * S + z]) > 1.5) { edgeCells++; continue; }
     if (y > 0 && Math.abs(v - combined[x * S * S + (y - 1) * S + z]) > 1.5) { edgeCells++; continue; }
     if (z > 0 && Math.abs(v - combined[x * S * S + y * S + (z - 1)]) > 1.5) { edgeCells++; continue; }
   }
-  const complexity = Math.min(1, spatialVariety * 0.4 + Math.min(1, temporalRate) * 0.3 + (edgeCells / N) * 0.3);
+
+  const Et = Ek + Ep;
+  const energyRatio = Et > 0 ? Ek / Et : 0;
+  // Spatial order: normalized neighbor correlation → [0,1]
+  const avgPairs = N * 4.67;
+  const spatialOrder = Math.min(1, Math.max(0, spatialCorr / (avgPairs * (meanAbs * meanAbs + 0.1)) * 0.5 + 0.5));
+  const stability = Math.exp(-temporalRate * 2);
+
+  // ── Invariant signature ──
+  const sig: InvariantSig = { meanAbs, energyRatio, spatialOrder, stability };
+
+  // Update running signature accumulator (EMA)
+  const acc = sub.sigAcc;
+  acc.meanAbs = acc.meanAbs * 0.95 + meanAbs * 0.05;
+  acc.energyRatio = acc.energyRatio * 0.95 + energyRatio * 0.05;
+  acc.spatialOrder = acc.spatialOrder * 0.95 + spatialOrder * 0.05;
+  acc.stability = acc.stability * 0.95 + stability * 0.05;
+  acc.count++;
+
+  // ── Fitness: stability_of_invariants + persistence + structured_complexity ──
+  const structuredComplexity = spatialVariety * 0.35 + temporalRate * 0.25 + (edgeCells / N) * 0.25 + spatialOrder * 0.15;
+  const invStability = stability * 0.5 + (1 - Math.abs(energyRatio - 0.5)) * 0.5;
+  const persistence = Math.min(1, meanAbs / 5);
+  const fitness = structuredComplexity * 0.40 + invStability * 0.35 + persistence * 0.25;
+
   sub.prevCombined.set(combined);
   let edSum = 0;
   for (let i = 0; i < N; i++) edSum += Math.abs(sub.obs[0][i] - sub.obs[NUM_OBS - 1][i]);
-  const Et = Ek + Ep;
-  return [{ SI: (stable / N) * 100, ESR: (excited / N) * 100, ED: edSum / N, Ep, Ek, Et, meanSpeed: sub.momentum.reduce((s, v) => s + Math.abs(v), 0) / N, energyRatio: Et > 0 ? Ek / Et : 0, complexity }, combined];
+
+  return [
+    { SI: (stable / N) * 100, ESR: (excited / N) * 100, ED: edSum / N,
+      Ep, Ek, Et, meanSpeed: sub.momentum.reduce((s, v) => s + Math.abs(v), 0) / N,
+      energyRatio, complexity: structuredComplexity, fitness, sig },
+    combined,
+  ];
 }
 
 function mutateSub(sub: SubLat): SubLat {
   const n = mkSubLat();
   n.alpha = Math.max(0.01, sub.alpha * (0.85 + Math.random() * 0.3));
-  n.beta = Math.max(0.01, sub.beta * (0.85 + Math.random() * 0.3));
+  n.beta  = Math.max(0.01, sub.beta  * (0.85 + Math.random() * 0.3));
   n.gamma = Math.max(0.05, sub.gamma * (0.85 + Math.random() * 0.3));
   n.theta = sub.theta;
   n.rules = sub.rules.map(r => mutNode(r));
-  if (Math.random() < 0.3) n.rules.push(mkNode());
+  n.weights = sub.weights.map(w => Math.max(0.01, w * (0.75 + Math.random() * 0.5)));
+  // Occasionally add a new rule or drop to 2
+  if (Math.random() < 0.25 && n.rules.length < 3) { n.rules.push(mkNode()); n.weights.push(0.4 + Math.random() * 0.4); }
+  if (n.rules.length > 3) { n.rules = n.rules.slice(0, 3); n.weights = n.weights.slice(0, 3); }
   return n;
 }
 
 // ===================== LEGACY RULE LIBRARY =====================
-interface LegacyRule { rule: PN; score: number; universe: number; }
+interface LegacyRule {
+  rule: PN; companions: PN[]; weights: number[];
+  score: number; fitness: number; universe: number;
+  sig: InvariantSig; isLaw: boolean; lawCount: number;
+}
+
+interface DiscoveredLaw {
+  sig: InvariantSig;
+  label: string;
+  matchCount: number;
+  firstUniverse: number;
+  lastUniverse: number;
+  confirmedRules: string[]; // descNode of rules that produce this invariant
+}
 
 function mergeLegacy(existing: LegacyRule[], incoming: LegacyRule[]): LegacyRule[] {
   const all = [...existing, ...incoming];
-  all.sort((a, b) => b.score - a.score);
+  all.sort((a, b) => b.fitness - a.fitness);
   const seen = new Set<string>(); const deduped: LegacyRule[] = [];
   for (const lr of all) { const key = descNode(lr.rule); if (!seen.has(key)) { seen.add(key); deduped.push(lr); } }
   return deduped.slice(0, MAX_LEGACY);
 }
+
+function detectAndUpdateLaws(laws: DiscoveredLaw[], incoming: LegacyRule, library: LegacyRule[], universeNum: number): [DiscoveredLaw[], boolean] {
+  if (!incoming.sig || library.length === 0) return [laws, false];
+  let matched = false;
+  const updated = [...laws];
+
+  for (const prev of library) {
+    if (!prev.sig || prev.universe === universeNum) continue;
+    const dist = sigDistance(incoming.sig, prev.sig);
+    if (dist < SIG_THRESHOLD) {
+      matched = true;
+      const existingLaw = updated.find(l => sigDistance(l.sig, incoming.sig) < SIG_THRESHOLD);
+      if (existingLaw) {
+        existingLaw.matchCount++;
+        existingLaw.lastUniverse = universeNum;
+        const k = descNode(incoming.rule);
+        if (!existingLaw.confirmedRules.includes(k)) existingLaw.confirmedRules.push(k);
+      } else if (updated.length < MAX_LAWS) {
+        updated.push({
+          sig: incoming.sig,
+          label: sigLabel(incoming.sig),
+          matchCount: 1,
+          firstUniverse: Math.min(prev.universe, universeNum),
+          lastUniverse: universeNum,
+          confirmedRules: [descNode(prev.rule), descNode(incoming.rule)].filter((v, i, a) => a.indexOf(v) === i),
+        });
+      }
+    }
+  }
+  return [updated.slice(0, MAX_LAWS), matched];
+}
+
 function saveLegacy(l: LegacyRule[]) { try { localStorage.setItem(LS_KEY, JSON.stringify(l)); } catch {} }
 function loadLegacy(): LegacyRule[] { try { const r = localStorage.getItem(LS_KEY); if (r) return JSON.parse(r); } catch {} return []; }
+function saveLaws(l: DiscoveredLaw[]) { try { localStorage.setItem(LS_KEY + "_laws", JSON.stringify(l)); } catch {} }
+function loadLaws(): DiscoveredLaw[] { try { const r = localStorage.getItem(LS_KEY + "_laws"); if (r) return JSON.parse(r); } catch {} return []; }
 
 // ===================== THREE.JS CONTEXT =====================
 interface ThreeCtx {
@@ -208,7 +392,6 @@ function updateScene(ctx: ThreeCtx, state: Float32Array, rotY: number) {
     const v = state[i];
     const abs = Math.abs(v);
     const intensity = Math.min(1, abs / 8);
-    // Scale cells by intensity — low-value cells shrink to near-zero
     const s = 0.05 + intensity * 0.82;
     const xi = Math.floor(i / (S * S));
     const yi = Math.floor((i % (S * S)) / S);
@@ -218,13 +401,10 @@ function updateScene(ctx: ThreeCtx, state: Float32Array, rotY: number) {
     _mat.compose(_pos, _quat, _scale);
     mesh.setMatrixAt(i, _mat);
     if (v > 0) {
-      // Bright red-orange for positive — minimum 40% lightness so always visible
       _color.setHSL(0.02 - intensity * 0.02, 1.0, 0.40 + intensity * 0.40);
     } else if (abs > 0.15) {
-      // Bright blue-violet for negative
       _color.setHSL(0.62 + intensity * 0.04, 1.0, 0.38 + intensity * 0.40);
     } else {
-      // Near-zero: dim grey so it doesn't disappear entirely
       _color.setRGB(0.15, 0.15, 0.22);
     }
     mesh.setColorAt(i, _color);
@@ -238,51 +418,35 @@ function updateScene(ctx: ThreeCtx, state: Float32Array, rotY: number) {
 
 function buildThreeCtx(canvas: HTMLCanvasElement): ThreeCtx | null {
   try {
-  const W = canvas.width, H = canvas.height;
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-  renderer.setSize(W, H, false);
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-
-  const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x02020f);
-
-  const camera = new THREE.PerspectiveCamera(52, W / H, 0.1, 100);
-  camera.position.set(11, 8, 11);
-  camera.lookAt(0, 0, 0);
-
-  // Lighting — bright and even so all cells are clearly visible
-  scene.add(new THREE.AmbientLight(0xffffff, 6));
-  const sun = new THREE.DirectionalLight(0xfff8f0, 5);
-  sun.position.set(8, 12, 6); scene.add(sun);
-  const fill = new THREE.DirectionalLight(0x88bbff, 3);
-  fill.position.set(-6, -4, -8); scene.add(fill);
-  const back = new THREE.DirectionalLight(0xffffff, 2.5);
-  back.position.set(0, -10, -10); scene.add(back);
-  const rim = new THREE.DirectionalLight(0xff8855, 2);
-  rim.position.set(0, -8, 0); scene.add(rim);
-
-  // Grid of cubes
-  const geo = new THREE.BoxGeometry(1, 1, 1);
-  const mat = new THREE.MeshStandardMaterial({ roughness: 0.55, metalness: 0.1, vertexColors: true });
-  const mesh = new THREE.InstancedMesh(geo, mat, N);
-  mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-  // Initialise all matrices to identity at grid positions
-  for (let i = 0; i < N; i++) {
-    const xi = Math.floor(i / (S * S)), yi = Math.floor((i % (S * S)) / S), zi = i % S;
-    _mat.identity(); _mat.setPosition(xi - OFFSET, yi - OFFSET, zi - OFFSET);
-    mesh.setMatrixAt(i, _mat);
-  }
-  mesh.instanceMatrix.needsUpdate = true;
-  mesh.castShadow = true; mesh.receiveShadow = true;
-
-  const pivot = new THREE.Group();
-  pivot.add(mesh);
-  scene.add(pivot);
-
-  return { renderer, scene, camera, mesh, pivot };
-  } catch {
-    return null;
-  }
+    const W = canvas.width, H = canvas.height;
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.setSize(W, H, false);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x02020f);
+    const camera = new THREE.PerspectiveCamera(52, W / H, 0.1, 100);
+    camera.position.set(11, 8, 11);
+    camera.lookAt(0, 0, 0);
+    scene.add(new THREE.AmbientLight(0xffffff, 6));
+    const sun = new THREE.DirectionalLight(0xfff8f0, 5); sun.position.set(8, 12, 6); scene.add(sun);
+    const fill = new THREE.DirectionalLight(0x88bbff, 3); fill.position.set(-6, -4, -8); scene.add(fill);
+    const back = new THREE.DirectionalLight(0xffffff, 2.5); back.position.set(0, -10, -10); scene.add(back);
+    const rim = new THREE.DirectionalLight(0xff8855, 2); rim.position.set(0, -8, 0); scene.add(rim);
+    const geo = new THREE.BoxGeometry(1, 1, 1);
+    const mat = new THREE.MeshStandardMaterial({ roughness: 0.55, metalness: 0.1, vertexColors: true });
+    const mesh = new THREE.InstancedMesh(geo, mat, N);
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    for (let i = 0; i < N; i++) {
+      const xi = Math.floor(i / (S * S)), yi = Math.floor((i % (S * S)) / S), zi = i % S;
+      _mat.identity(); _mat.setPosition(xi - OFFSET, yi - OFFSET, zi - OFFSET);
+      mesh.setMatrixAt(i, _mat);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    const pivot = new THREE.Group();
+    pivot.add(mesh);
+    scene.add(pivot);
+    return { renderer, scene, camera, mesh, pivot };
+  } catch { return null; }
 }
 
 // ===================== 2D ISOMETRIC FALLBACK =====================
@@ -307,7 +471,6 @@ function drawLattice2D(canvas: HTMLCanvasElement, state: Float32Array) {
     const py = cy + (ix + iz) * TH * 0.5 - iy * TH;
     const intensity = Math.min(1, Math.abs(val) / 5);
     const alpha = 0.5 + intensity * 0.5;
-    // Minimum brightness of 120 so even low-intensity cells are clearly visible
     const bright = Math.floor(120 + intensity * 135);
     ctx.beginPath();
     ctx.moveTo(px, py - TH * 0.5); ctx.lineTo(px + TW * 0.88, py);
@@ -352,8 +515,9 @@ interface VisStats {
   universe: number; generation: number;
   SI: number; ESR: number; ED: number;
   Ep: number; Ek: number; Et: number;
-  meanSpeed: number; energyRatio: number; complexity: number;
+  meanSpeed: number; energyRatio: number; complexity: number; fitness: number;
   phiFormula: string; legacyCount: number; legacySeeded: boolean;
+  lawCount: number; sig: InvariantSig;
 }
 
 function Pill({ label, value, color = "text-gray-100" }: { label: string; value: string; color?: string }) {
@@ -365,12 +529,23 @@ function Pill({ label, value, color = "text-gray-100" }: { label: string; value:
   );
 }
 
+function SigBar({ label, value, color }: { label: string; value: number; color: string }) {
+  return (
+    <div className="flex items-center gap-2">
+      <span className="text-[10px] text-gray-500 w-24 shrink-0">{label}</span>
+      <div className="flex-1 h-1.5 bg-gray-800 rounded-full overflow-hidden">
+        <div className={`h-full rounded-full ${color}`} style={{ width: `${Math.min(100, value * 100).toFixed(0)}%` }} />
+      </div>
+      <span className="text-[10px] font-mono text-gray-400 w-8 text-right">{(value * 100).toFixed(0)}%</span>
+    </div>
+  );
+}
+
 // ===================== MAIN COMPONENT =====================
 export default function UniverseSimulation() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const threeRef = useRef<ThreeCtx | null>(null);
   const rotYRef = useRef(0);
-  // Mouse-drag rotation
   const dragRef = useRef<{ active: boolean; lastX: number; lastY: number }>({ active: false, lastX: 0, lastY: 0 });
   const pitchRef = useRef(0.28);
 
@@ -380,72 +555,104 @@ export default function UniverseSimulation() {
   const universeRef = useRef(0);
   const frameRef = useRef(0);
   const popRef = useRef<SubLat[]>([]);
-  const esrScoresRef = useRef<number[]>([]);
+  const fitnessScoresRef = useRef<number[]>([]);
   const combinedRef = useRef<Float32Array>(new Float32Array(N));
   const legacyRef = useRef<LegacyRule[]>([]);
-  const bestComplexityRef = useRef(0);
+  const discoveredLawsRef = useRef<DiscoveredLaw[]>([]);
+  const bestFitnessRef = useRef(0);
   const bestRuleRef = useRef<PN>(mkNode());
+  const bestWeightsRef = useRef<number[]>([1]);
+  const bestSigRef = useRef<InvariantSig>({ meanAbs: 0, energyRatio: 0.5, spatialOrder: 0.5, stability: 0.5 });
 
   const [running, setRunning] = useState(true);
   const [showLibrary, setShowLibrary] = useState(false);
   const [showPresets, setShowPresets] = useState(false);
+  const [showLaws, setShowLaws] = useState(false);
   const [librarySnapshot, setLibrarySnapshot] = useState<LegacyRule[]>([]);
+  const [lawsSnapshot, setLawsSnapshot] = useState<DiscoveredLaw[]>([]);
   const [universeHistory, setUniverseHistory] = useState<number[]>([]);
   const [stats, setStats] = useState<VisStats>({
     universe: 1, generation: 0, SI: 100, ESR: 0, ED: 0, Ep: 0, Ek: 0, Et: 0,
-    meanSpeed: 0, energyRatio: 0, complexity: 0, phiFormula: "initializing…",
-    legacyCount: 0, legacySeeded: false,
+    meanSpeed: 0, energyRatio: 0, complexity: 0, fitness: 0,
+    phiFormula: "initializing…", legacyCount: 0, legacySeeded: false,
+    lawCount: 0, sig: { meanAbs: 0, energyRatio: 0.5, spatialOrder: 0.5, stability: 0.5 },
   });
 
   const resetSim = useCallback((isFirst = false) => {
-    if (!isFirst && bestComplexityRef.current > 0) {
-      const incoming: LegacyRule[] = [{ rule: bestRuleRef.current, score: bestComplexityRef.current, universe: universeRef.current }];
-      legacyRef.current = mergeLegacy(legacyRef.current, incoming);
+    if (!isFirst && bestFitnessRef.current > 0) {
+      const incoming: LegacyRule = {
+        rule: bestRuleRef.current,
+        companions: [],
+        weights: bestWeightsRef.current,
+        score: bestFitnessRef.current,
+        fitness: bestFitnessRef.current,
+        universe: universeRef.current,
+        sig: bestSigRef.current,
+        isLaw: false,
+        lawCount: 0,
+      };
+      const [updatedLaws, matched] = detectAndUpdateLaws(
+        discoveredLawsRef.current, incoming, legacyRef.current, universeRef.current
+      );
+      discoveredLawsRef.current = updatedLaws;
+      if (matched) saveLaws(updatedLaws);
+      legacyRef.current = mergeLegacy(legacyRef.current, [incoming]);
       saveLegacy(legacyRef.current);
-      setUniverseHistory(h => [...h.slice(-MAX_HISTORY + 1), bestComplexityRef.current]);
+      setUniverseHistory(h => [...h.slice(-MAX_HISTORY + 1), bestFitnessRef.current]);
+      setLawsSnapshot([...discoveredLawsRef.current]);
     }
+
     const legacy = legacyRef.current;
     const seeded = legacy.length > 0 && !isFirst;
     const newPop: SubLat[] = [];
-    if (seeded) for (let i = 0; i < Math.min(2, legacy.length); i++) {
-      const sub = mkSubLat(); sub.rules = [mutNode(legacy[i].rule, 0.1), mkNode()]; newPop.push(sub);
+    if (seeded) {
+      for (let i = 0; i < Math.min(2, legacy.length); i++) {
+        const sub = mkSubLat();
+        sub.rules = [mutNode(legacy[i].rule, 0.08), mkNode()];
+        sub.weights = [...legacy[i].weights, 0.5];
+        newPop.push(sub);
+      }
     }
     while (newPop.length < POP_SIZE) newPop.push(mkSubLat());
+
     popRef.current = newPop;
-    esrScoresRef.current = new Array(POP_SIZE).fill(0);
+    fitnessScoresRef.current = new Array(POP_SIZE).fill(0);
     combinedRef.current = new Float32Array(N);
     tickRef.current = 0; genRef.current = 0;
-    bestComplexityRef.current = 0; bestRuleRef.current = mkNode();
+    bestFitnessRef.current = 0; bestRuleRef.current = mkNode();
+    bestWeightsRef.current = [1]; bestSigRef.current = { meanAbs: 0, energyRatio: 0.5, spatialOrder: 0.5, stability: 0.5 };
     universeRef.current += 1;
     setLibrarySnapshot([...legacyRef.current]);
-    setStats(s => ({ ...s, universe: universeRef.current, generation: 0, ESR: 0, complexity: 0, legacyCount: legacy.length, legacySeeded: seeded }));
+    setStats(s => ({
+      ...s, universe: universeRef.current, generation: 0, ESR: 0, complexity: 0, fitness: 0,
+      legacyCount: legacy.length, legacySeeded: seeded,
+      lawCount: discoveredLawsRef.current.filter(l => l.matchCount >= LAW_MATCHES).length,
+    }));
   }, []);
 
-  // Mount: restore library, build Three.js scene, start sim
   useEffect(() => {
-    const saved = loadLegacy();
-    if (saved.length > 0) { legacyRef.current = saved; setLibrarySnapshot(saved); }
+    const savedLib = loadLegacy();
+    if (savedLib.length > 0) { legacyRef.current = savedLib; setLibrarySnapshot(savedLib); }
+    const savedLaws = loadLaws();
+    if (savedLaws.length > 0) { discoveredLawsRef.current = savedLaws; setLawsSnapshot(savedLaws); }
     resetSim(true);
   }, [resetSim]);
 
-  // Build Three.js scene once canvas exists
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = buildThreeCtx(canvas);
     threeRef.current = ctx;
-    return () => { ctx.renderer.dispose(); };
+    return () => { if (ctx) ctx.renderer.dispose(); };
   }, []);
 
-  // Mouse drag handlers for rotation
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const onDown = (e: MouseEvent) => { dragRef.current = { active: true, lastX: e.clientX, lastY: e.clientY }; };
     const onMove = (e: MouseEvent) => {
       if (!dragRef.current.active) return;
-      const dx = e.clientX - dragRef.current.lastX;
-      const dy = e.clientY - dragRef.current.lastY;
+      const dx = e.clientX - dragRef.current.lastX, dy = e.clientY - dragRef.current.lastY;
       rotYRef.current += dx * 0.012;
       pitchRef.current = Math.max(-0.8, Math.min(0.8, pitchRef.current + dy * 0.008));
       dragRef.current.lastX = e.clientX; dragRef.current.lastY = e.clientY;
@@ -462,19 +669,28 @@ export default function UniverseSimulation() {
     const loop = () => {
       if (runningRef.current && popRef.current.length > 0) {
         tickRef.current++;
-        let bestC = -1, bestMetrics: Metrics | null = null, bestFormula = "";
+        let bestF = -1, bestMetrics: Metrics | null = null, bestFormula = "";
+
         for (let i = 0; i < popRef.current.length; i++) {
           const sub = popRef.current[i];
           const [metrics, combined] = stepSubLat(sub);
-          esrScoresRef.current[i] = (esrScoresRef.current[i] ?? 0) * 0.9 + metrics.complexity * 0.1;
-          if (metrics.complexity > bestC) { bestC = metrics.complexity; bestMetrics = metrics; combinedRef.current = combined; bestFormula = descNode(sub.rules[0]); }
-          if (metrics.complexity > bestComplexityRef.current) { bestComplexityRef.current = metrics.complexity; bestRuleRef.current = sub.rules[0]; }
+          fitnessScoresRef.current[i] = (fitnessScoresRef.current[i] ?? 0) * 0.9 + metrics.fitness * 0.1;
+          if (metrics.fitness > bestF) {
+            bestF = metrics.fitness; bestMetrics = metrics; combinedRef.current = combined;
+            bestFormula = sub.rules.length > 1
+              ? sub.rules.map((r, j) => `${sub.weights[j].toFixed(1)}·${descNode(r)}`).join(" + ")
+              : descNode(sub.rules[0]);
+          }
+          if (metrics.fitness > bestFitnessRef.current) {
+            bestFitnessRef.current = metrics.fitness;
+            bestRuleRef.current = sub.rules[0];
+            bestWeightsRef.current = [...sub.weights];
+            bestSigRef.current = { ...sub.sigAcc };
+          }
         }
 
-        // Auto-rotate (slow, unless dragging)
         if (!dragRef.current.active) rotYRef.current += 0.005;
 
-        // Render — 3D if WebGL available, otherwise 2D isometric fallback
         const ctx = threeRef.current;
         if (ctx) {
           ctx.pivot.rotation.x = pitchRef.current;
@@ -483,27 +699,32 @@ export default function UniverseSimulation() {
           drawLattice2D(canvasRef.current, combinedRef.current);
         }
 
+        // Evolve population every generation
         if (tickRef.current % TICKS_PER_GEN === 0) {
-          const scored = popRef.current.map((sub, i) => [sub, esrScoresRef.current[i]] as [SubLat, number]);
+          const scored = popRef.current.map((sub, i) => [sub, fitnessScoresRef.current[i]] as [SubLat, number]);
           scored.sort((a, b) => b[1] - a[1]);
           const survivors = scored.slice(0, 2).map(s => s[0]);
           const newPop = [...survivors, ...survivors.map(mutateSub)];
-          popRef.current = newPop; esrScoresRef.current = new Array(newPop.length).fill(0); genRef.current++;
+          popRef.current = newPop; fitnessScoresRef.current = new Array(newPop.length).fill(0); genRef.current++;
         }
 
         if (tickRef.current % 5 === 0 && bestMetrics) {
           const m = bestMetrics;
-          setStats(s => ({ ...s, universe: universeRef.current, generation: genRef.current, SI: m.SI, ESR: m.ESR, ED: m.ED, Ep: m.Ep, Ek: m.Ek, Et: m.Et, meanSpeed: m.meanSpeed, energyRatio: m.energyRatio, complexity: m.complexity, phiFormula: bestFormula, legacyCount: legacyRef.current.length }));
+          const confirmedLaws = discoveredLawsRef.current.filter(l => l.matchCount >= LAW_MATCHES).length;
+          setStats(s => ({
+            ...s, universe: universeRef.current, generation: genRef.current,
+            SI: m.SI, ESR: m.ESR, ED: m.ED, Ep: m.Ep, Ek: m.Ek, Et: m.Et,
+            meanSpeed: m.meanSpeed, energyRatio: m.energyRatio,
+            complexity: m.complexity, fitness: m.fitness,
+            phiFormula: bestFormula,
+            legacyCount: legacyRef.current.length,
+            lawCount: confirmedLaws, sig: m.sig,
+          }));
         }
       } else {
-        // Keep rendering even when paused (allow drag rotation in 3D)
         if (!dragRef.current.active) rotYRef.current += 0.002;
         const ctx = threeRef.current;
-        if (ctx) {
-          ctx.pivot.rotation.y = rotYRef.current;
-          ctx.pivot.rotation.x = pitchRef.current;
-          ctx.renderer.render(ctx.scene, ctx.camera);
-        }
+        if (ctx) { ctx.pivot.rotation.y = rotYRef.current; ctx.pivot.rotation.x = pitchRef.current; ctx.renderer.render(ctx.scene, ctx.camera); }
       }
       frameRef.current = requestAnimationFrame(loop);
     };
@@ -512,32 +733,38 @@ export default function UniverseSimulation() {
   }, []);
 
   const togglePause = useCallback(() => { runningRef.current = !runningRef.current; setRunning(r => !r); }, []);
-  useEffect(() => { const h = (e: KeyboardEvent) => { if (e.key === " ") togglePause(); }; window.addEventListener("keydown", h); return () => window.removeEventListener("keydown", h); }, [togglePause]);
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => { if (e.key === " ") togglePause(); };
+    window.addEventListener("keydown", h); return () => window.removeEventListener("keydown", h);
+  }, [togglePause]);
 
   const injectPreset = useCallback((node: PN) => {
-    const sub = mkSubLat(); sub.rules = [node, mkNode()];
-    if (popRef.current.length > 0) { popRef.current[0] = sub; esrScoresRef.current[0] = 0; }
+    const sub = mkSubLat(); sub.rules = [node, mkNode()]; sub.weights = [0.8, 0.4];
+    if (popRef.current.length > 0) { popRef.current[0] = sub; fitnessScoresRef.current[0] = 0; }
     setShowPresets(false);
   }, []);
 
   const clearLibrary = useCallback(() => {
-    legacyRef.current = []; saveLegacy([]); setLibrarySnapshot([]); setUniverseHistory([]);
-    setStats(s => ({ ...s, legacyCount: 0, legacySeeded: false }));
+    legacyRef.current = []; discoveredLawsRef.current = [];
+    saveLegacy([]); saveLaws([]);
+    setLibrarySnapshot([]); setLawsSnapshot([]); setUniverseHistory([]);
+    setStats(s => ({ ...s, legacyCount: 0, legacySeeded: false, lawCount: 0 }));
   }, []);
 
-  const esrColor = stats.ESR > 60 ? "text-red-400" : stats.ESR > 30 ? "text-yellow-400" : "text-green-400";
-  const siColor = stats.SI > 80 ? "text-green-400" : stats.SI > 50 ? "text-yellow-400" : "text-red-400";
-  const complexityColor = stats.complexity > 0.6 ? "text-emerald-400" : stats.complexity > 0.3 ? "text-lime-400" : "text-gray-400";
+  const fitnessColor = stats.fitness > 0.65 ? "text-emerald-400" : stats.fitness > 0.4 ? "text-lime-400" : "text-gray-400";
+  const complexityColor = stats.complexity > 0.6 ? "text-violet-400" : stats.complexity > 0.3 ? "text-purple-400" : "text-gray-500";
+  const lawsColor = stats.lawCount > 0 ? "text-amber-400" : "text-gray-500";
+  const confirmedLaws = lawsSnapshot.filter(l => l.matchCount >= LAW_MATCHES);
 
   return (
     <div className="flex flex-col items-center justify-start min-h-screen bg-gray-950 text-white select-none p-4 pb-8">
       <div className="w-full max-w-2xl">
         <div className="mb-3 text-center">
-          <h1 className="text-xl font-bold tracking-wide text-gray-100">Yunabi V78+ Hybrid Universe</h1>
-          <p className="text-xs text-gray-500 mt-0.5">3D evolving lattice · genetic Φ rules · observer entanglement · emergent physics</p>
+          <h1 className="text-xl font-bold tracking-wide text-gray-100">Yunabi Discovery Engine</h1>
+          <p className="text-xs text-gray-500 mt-0.5">spatial locality · Ω memory · causal propagation · invariant law detection</p>
         </div>
 
-        {/* 3D Canvas */}
+        {/* Canvas */}
         <div className="relative w-full rounded-xl overflow-hidden border border-gray-800 shadow-2xl" style={{ aspectRatio: "1 / 1" }}>
           <canvas ref={canvasRef} width={600} height={600} className="w-full h-full cursor-grab active:cursor-grabbing" />
 
@@ -555,12 +782,12 @@ export default function UniverseSimulation() {
             </div>
             {stats.legacySeeded && (
               <div className="bg-amber-950/70 border border-amber-700/60 rounded-lg px-3 py-1 text-[10px] font-mono text-amber-300">
-                ⚡ {stats.legacyCount} inherited law{stats.legacyCount !== 1 ? "s" : ""} seeded
+                ⚡ {stats.legacyCount} rule{stats.legacyCount !== 1 ? "s" : ""} seeded from library
               </div>
             )}
-            {stats.legacyCount > 0 && !stats.legacySeeded && (
-              <div className="bg-black/50 border border-gray-700 rounded-lg px-3 py-1 text-[10px] font-mono text-gray-400">
-                📚 {stats.legacyCount} law{stats.legacyCount !== 1 ? "s" : ""} in library
+            {stats.lawCount > 0 && (
+              <div className="bg-emerald-950/80 border border-emerald-700/60 rounded-lg px-3 py-1 text-[10px] font-mono text-emerald-300">
+                ⚖ {stats.lawCount} confirmed law{stats.lawCount !== 1 ? "s" : ""} discovered
               </div>
             )}
           </div>
@@ -576,14 +803,14 @@ export default function UniverseSimulation() {
           </div>
         </div>
 
-        {/* Stats */}
+        {/* Stats pills */}
         <div className="mt-3 grid grid-cols-3 sm:grid-cols-6 gap-2">
-          <Pill label="Complexity" value={`${(stats.complexity * 100).toFixed(1)}%`} color={complexityColor} />
-          <Pill label="ESR %" value={`${stats.ESR.toFixed(1)}%`} color={esrColor} />
-          <Pill label="SI %" value={`${stats.SI.toFixed(1)}%`} color={siColor} />
-          <Pill label="Entangle Δ" value={stats.ED.toFixed(3)} color="text-cyan-400" />
-          <Pill label="Ep (pot.)" value={stats.Ep.toFixed(2)} color="text-blue-400" />
-          <Pill label="Ek (kin.)" value={stats.Ek.toFixed(2)} color="text-orange-400" />
+          <Pill label="Fitness"     value={`${(stats.fitness * 100).toFixed(1)}%`}    color={fitnessColor} />
+          <Pill label="Complexity"  value={`${(stats.complexity * 100).toFixed(1)}%`}  color={complexityColor} />
+          <Pill label="Stability"   value={`${(stats.sig.stability * 100).toFixed(1)}%`} color="text-cyan-400" />
+          <Pill label="Spatial Ord" value={`${(stats.sig.spatialOrder * 100).toFixed(1)}%`} color="text-blue-400" />
+          <Pill label="Ep (pot.)"   value={stats.Ep.toFixed(1)}                        color="text-indigo-400" />
+          <Pill label="Laws ⚖"      value={String(stats.lawCount)}                     color={lawsColor} />
         </div>
 
         {/* Controls */}
@@ -594,18 +821,21 @@ export default function UniverseSimulation() {
           <button onClick={() => resetSim(false)} className="px-4 py-2 rounded text-sm font-medium bg-amber-900/60 hover:bg-amber-800/60 border border-amber-700/50 text-amber-200 transition-all">
             → Next Universe
           </button>
-          <button onClick={() => { setShowPresets(p => !p); setShowLibrary(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showPresets ? "bg-violet-800 border-violet-600 text-violet-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
+          <button onClick={() => { setShowPresets(p => !p); setShowLibrary(false); setShowLaws(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showPresets ? "bg-violet-800 border-violet-600 text-violet-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
             ⚗ Inject Rule
           </button>
-          <button onClick={() => { setShowLibrary(l => !l); setShowPresets(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showLibrary ? "bg-blue-900 border-blue-600 text-blue-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
+          <button onClick={() => { setShowLibrary(l => !l); setShowPresets(false); setShowLaws(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showLibrary ? "bg-blue-900 border-blue-600 text-blue-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
             📚 Library {librarySnapshot.length > 0 ? `(${librarySnapshot.length})` : ""}
+          </button>
+          <button onClick={() => { setShowLaws(l => !l); setShowPresets(false); setShowLibrary(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showLaws ? "bg-emerald-900 border-emerald-600 text-emerald-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
+            ⚖ Laws {confirmedLaws.length > 0 ? `(${confirmedLaws.length})` : ""}
           </button>
         </div>
 
         {/* Preset panel */}
         {showPresets && (
           <div className="mt-3 bg-gray-900 border border-violet-900/50 rounded-xl p-3">
-            <p className="text-xs text-gray-400 mb-2 font-mono">Choose a law to inject into the first population slot:</p>
+            <p className="text-xs text-gray-400 mb-2 font-mono">Inject a law into the first population slot:</p>
             <div className="flex flex-col gap-1.5">
               {PRESETS.map(p => (
                 <button key={p.label} onClick={() => injectPreset(p.node)} className="text-left px-3 py-2 rounded-lg bg-gray-800 hover:bg-violet-900/40 border border-gray-700 hover:border-violet-700 transition-all">
@@ -621,41 +851,111 @@ export default function UniverseSimulation() {
         {showLibrary && (
           <div className="mt-3 bg-gray-900 border border-blue-900/50 rounded-xl p-3">
             <div className="flex items-center justify-between mb-2">
-              <p className="text-xs text-gray-400 font-mono">Inherited law library — persists across reloads</p>
+              <p className="text-xs text-gray-400 font-mono">Rule library — best fitness rules across universes</p>
               {librarySnapshot.length > 0 && (
-                <button onClick={clearLibrary} className="text-[10px] text-red-500 hover:text-red-400 border border-red-900/50 rounded px-2 py-0.5 transition-all">Clear</button>
+                <button onClick={clearLibrary} className="text-[10px] text-red-500 hover:text-red-400 border border-red-900/50 rounded px-2 py-0.5 transition-all">Clear all</button>
               )}
             </div>
             {librarySnapshot.length === 0 ? (
-              <p className="text-[10px] text-gray-600 text-center py-3">No laws saved yet — run a universe and click → Next Universe</p>
+              <p className="text-[10px] text-gray-600 text-center py-3">No rules saved yet — run a universe then click → Next Universe</p>
             ) : librarySnapshot.map((lr, i) => (
-              <div key={i} className="flex items-center justify-between bg-gray-800 rounded-lg px-3 py-2 border border-gray-700 mb-1.5">
-                <div>
-                  <span className="text-[10px] text-gray-500">#{i + 1} · U{lr.universe} · </span>
-                  <span className="text-[10px] text-emerald-400">{(lr.score * 100).toFixed(1)}% complexity</span>
-                  <p className="text-xs font-mono text-purple-300 mt-0.5">φ(x) = {descNode(lr.rule)}</p>
+              <div key={i} className="bg-gray-800 rounded-lg px-3 py-2 border border-gray-700 mb-1.5">
+                <div className="flex items-start justify-between">
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-1.5 mb-0.5">
+                      <span className="text-[10px] text-gray-500">#{i + 1} · U{lr.universe}</span>
+                      {lr.isLaw && <span className="text-[9px] bg-emerald-900/60 border border-emerald-700/50 text-emerald-300 rounded px-1">⚖ LAW</span>}
+                      <span className="text-[10px] text-emerald-400">{(lr.fitness * 100).toFixed(1)}% fit</span>
+                    </div>
+                    <p className="text-xs font-mono text-purple-300 truncate">φ = {descNode(lr.rule)}</p>
+                    {lr.sig && (
+                      <div className="mt-1.5 space-y-0.5">
+                        <SigBar label="Stability"   value={lr.sig.stability}    color="bg-cyan-500" />
+                        <SigBar label="Spatial ord" value={lr.sig.spatialOrder} color="bg-blue-500" />
+                        <SigBar label="Energy kin"  value={lr.sig.energyRatio}  color="bg-orange-500" />
+                      </div>
+                    )}
+                  </div>
+                  <button onClick={() => { injectPreset(lr.rule); setShowLibrary(false); }} className="text-[10px] text-blue-400 hover:text-blue-300 border border-blue-900/50 hover:border-blue-700 rounded px-2 py-1 ml-2 mt-0.5 whitespace-nowrap shrink-0">Inject</button>
                 </div>
-                <button onClick={() => { injectPreset(lr.rule); setShowLibrary(false); }} className="text-[10px] text-blue-400 hover:text-blue-300 border border-blue-900/50 hover:border-blue-700 rounded px-2 py-1 ml-2 whitespace-nowrap">Inject</button>
               </div>
             ))}
           </div>
         )}
 
-        {/* Complexity history graph */}
+        {/* Discovered Laws panel */}
+        {showLaws && (
+          <div className="mt-3 bg-gray-900 border border-emerald-900/50 rounded-xl p-3">
+            <p className="text-xs text-gray-400 font-mono mb-2">Invariant laws — patterns that persist across multiple universes</p>
+            {confirmedLaws.length === 0 ? (
+              <div className="text-center py-4">
+                <p className="text-[10px] text-gray-600 mb-1">No confirmed laws yet.</p>
+                <p className="text-[10px] text-gray-700">Run several universes — rules producing the same invariant signature will be promoted to laws.</p>
+              </div>
+            ) : confirmedLaws.map((law, i) => (
+              <div key={i} className="bg-gray-800 rounded-lg px-3 py-2.5 border border-emerald-900/40 mb-2">
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-sm font-semibold text-emerald-300">⚖ {law.label}</span>
+                  <span className="text-[10px] text-gray-500">×{law.matchCount} matches · U{law.firstUniverse}→U{law.lastUniverse}</span>
+                </div>
+                <div className="space-y-0.5 mb-2">
+                  <SigBar label="Stability"    value={law.sig.stability}    color="bg-cyan-500" />
+                  <SigBar label="Spatial ord"  value={law.sig.spatialOrder} color="bg-blue-500" />
+                  <SigBar label="Energy kin"   value={law.sig.energyRatio}  color="bg-orange-500" />
+                  <SigBar label="Field dense"  value={Math.min(1, law.sig.meanAbs / 8)} color="bg-rose-500" />
+                </div>
+                {law.confirmedRules.length > 0 && (
+                  <div>
+                    <p className="text-[9px] text-gray-600 mb-1">Rules that produce this invariant:</p>
+                    {law.confirmedRules.slice(0, 3).map((r, j) => (
+                      <p key={j} className="text-[10px] font-mono text-purple-400 truncate">φ = {r}</p>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+            {lawsSnapshot.filter(l => l.matchCount < LAW_MATCHES).length > 0 && (
+              <div className="mt-2 pt-2 border-t border-gray-800">
+                <p className="text-[10px] text-gray-600 mb-1">Candidate patterns (not yet confirmed):</p>
+                {lawsSnapshot.filter(l => l.matchCount < LAW_MATCHES).map((law, i) => (
+                  <div key={i} className="flex items-center justify-between py-1 text-[10px]">
+                    <span className="text-gray-500">{law.label}</span>
+                    <span className="text-gray-600">{law.matchCount}/{LAW_MATCHES} matches</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Fitness history graph */}
         <div className="mt-3 bg-gray-900/60 border border-gray-800 rounded-xl px-3 pt-2 pb-1">
-          <p className="text-[10px] text-gray-500 mb-1 font-mono">Complexity trend across universes</p>
+          <p className="text-[10px] text-gray-500 mb-1 font-mono">Fitness trend across universes</p>
           <SparkLine data={universeHistory} />
         </div>
 
+        {/* Current invariant signature */}
+        {stats.universe > 1 && (
+          <div className="mt-3 bg-gray-900/60 border border-gray-800 rounded-xl px-3 py-2">
+            <p className="text-[10px] text-gray-500 mb-2 font-mono">Current universe invariant signature</p>
+            <div className="space-y-1">
+              <SigBar label="Stability"   value={stats.sig.stability}    color="bg-cyan-600" />
+              <SigBar label="Spatial ord" value={stats.sig.spatialOrder} color="bg-blue-600" />
+              <SigBar label="Energy kin"  value={stats.sig.energyRatio}  color="bg-orange-600" />
+              <SigBar label="Field dense" value={Math.min(1, stats.sig.meanAbs / 8)} color="bg-rose-600" />
+            </div>
+          </div>
+        )}
+
         {/* Legend */}
-        <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-[10px] text-gray-500 text-center">
-          <div><span className="text-red-400">■</span> Positive field · <span className="text-blue-400">■</span> Negative field · size = intensity</div>
-          <div><span className="text-emerald-400">Complexity</span> fitness · <span className="text-yellow-400">ESR</span> excitation rate</div>
-          <div><span className="text-cyan-400">Δ</span> Observer entanglement distance</div>
-          <div><span className="text-purple-400">φ(x)</span> Active evolved physics rule</div>
+        <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-[10px] text-gray-600 text-center">
+          <div><span className="text-red-400">■</span> Positive · <span className="text-blue-400">■</span> Negative · size = intensity</div>
+          <div><span className="text-emerald-400">Fitness</span> = complexity + inv.stability + persistence</div>
+          <div><span className="text-cyan-400">Ω memory</span> creates inertia · <span className="text-purple-400">Laplacian</span> couples neighbors</div>
+          <div><span className="text-amber-400">Laws ⚖</span> = rules whose invariants repeat across universes</div>
         </div>
         <div className="text-[10px] text-gray-700 text-center mt-2">
-          {S}³={N} cells · {NUM_OBS} observers · {POP_SIZE} pop · evolves every {TICKS_PER_GEN} ticks · drag to rotate
+          {S}³={N} cells · Ω-memory field · spatial locality · causal Δ-clamp · {POP_SIZE} pop · multi-rule blend
         </div>
       </div>
     </div>

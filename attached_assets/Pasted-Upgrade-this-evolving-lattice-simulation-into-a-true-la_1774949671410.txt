@@ -1,0 +1,59 @@
+Upgrade this evolving lattice simulation into a true law-discovery system.
+
+Core objective:
+Transform it from “complexity optimization” into “emergent physics discovery” by introducing invariants, memory, and locality.
+
+Implement the following:
+
+1. Spatial Locality (Field Physics)
+   Each cell must interact with its neighbors.
+   Add a nearest-neighbor coupling term so state updates depend on spatial gradients, enabling wave propagation and structure formation.
+
+2. Ω Memory Field (Temporal Persistence)
+   Introduce a persistent memory field (omega) per cell:
+   omega[i] = decay * omega[i] + (1 - decay) * current_state[i]
+   Modify φ(x) to take (x + k·omega) as input.
+   This creates inertia, history, and stable structures.
+
+3. Finite Propagation Speed (Causality)
+   Limit how fast state changes per step:
+   delta = clamp(current - previous, -c, +c)
+   This enforces a maximum signal speed and enables causal structure.
+
+4. Invariant Detection (LAW DISCOVERY — CRITICAL)
+   After each universe run, compute signatures:
+
+* mean field value
+* total energy (Ep + Ek)
+* variance / spatial distribution
+* temporal stability
+
+Track these across universes.
+If a pattern remains stable across multiple universes despite mutations:
+→ classify it as an emergent LAW.
+
+5. Rule Signature + Clustering
+   Store for each rule:
+
+* its symbolic form
+* its resulting invariant signature
+
+Cluster similar signatures.
+Promote rules that consistently produce the same invariant outcome.
+
+6. Multi-Rule Interaction
+   Instead of a single φ rule, allow blending:
+   φ(x) = w1·φ1(x) + w2·φ2(x)
+   This enables interference, richer dynamics, and composite laws.
+
+7. Fitness Redefinition
+   Replace “complexity-only” fitness with:
+   fitness = stability_of_invariants + persistence + structured_complexity
+
+Goal:
+Select rules that create stable, repeatable structures—not just chaotic complexity.
+
+End condition:
+The system should begin identifying rules that repeatedly produce conserved quantities or stable patterns across universes.
+
+This transforms the simulation into a Yunabi Discovery Engine where laws are not programmed, but emerge, persist, and are recognized.
