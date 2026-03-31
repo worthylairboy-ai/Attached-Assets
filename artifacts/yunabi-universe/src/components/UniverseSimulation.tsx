@@ -218,14 +218,14 @@ function updateScene(ctx: ThreeCtx, state: Float32Array, rotY: number) {
     _mat.compose(_pos, _quat, _scale);
     mesh.setMatrixAt(i, _mat);
     if (v > 0) {
-      // Red-orange for positive
-      _color.setHSL(0.02 - intensity * 0.02, 0.95, 0.12 + intensity * 0.55);
+      // Bright red-orange for positive — minimum 40% lightness so always visible
+      _color.setHSL(0.02 - intensity * 0.02, 1.0, 0.40 + intensity * 0.40);
     } else if (abs > 0.15) {
-      // Blue-cyan for negative
-      _color.setHSL(0.60 + intensity * 0.05, 0.95, 0.12 + intensity * 0.55);
+      // Bright blue-violet for negative
+      _color.setHSL(0.62 + intensity * 0.04, 1.0, 0.38 + intensity * 0.40);
     } else {
-      // Near-zero: dark
-      _color.setRGB(0.04, 0.04, 0.07);
+      // Near-zero: dim grey so it doesn't disappear entirely
+      _color.setRGB(0.15, 0.15, 0.22);
     }
     mesh.setColorAt(i, _color);
   }
@@ -245,24 +245,25 @@ function buildThreeCtx(canvas: HTMLCanvasElement): ThreeCtx | null {
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x02020f);
-  scene.fog = new THREE.Fog(0x02020f, 18, 30);
 
   const camera = new THREE.PerspectiveCamera(52, W / H, 0.1, 100);
   camera.position.set(11, 8, 11);
   camera.lookAt(0, 0, 0);
 
-  // Lighting
-  scene.add(new THREE.AmbientLight(0x223355, 4));
-  const sun = new THREE.DirectionalLight(0xfff0e0, 3);
+  // Lighting — bright and even so all cells are clearly visible
+  scene.add(new THREE.AmbientLight(0xffffff, 6));
+  const sun = new THREE.DirectionalLight(0xfff8f0, 5);
   sun.position.set(8, 12, 6); scene.add(sun);
-  const fill = new THREE.DirectionalLight(0x4488ff, 1.2);
+  const fill = new THREE.DirectionalLight(0x88bbff, 3);
   fill.position.set(-6, -4, -8); scene.add(fill);
-  const rim = new THREE.DirectionalLight(0xff6633, 0.8);
+  const back = new THREE.DirectionalLight(0xffffff, 2.5);
+  back.position.set(0, -10, -10); scene.add(back);
+  const rim = new THREE.DirectionalLight(0xff8855, 2);
   rim.position.set(0, -8, 0); scene.add(rim);
 
   // Grid of cubes
   const geo = new THREE.BoxGeometry(1, 1, 1);
-  const mat = new THREE.MeshStandardMaterial({ roughness: 0.35, metalness: 0.45, vertexColors: true });
+  const mat = new THREE.MeshStandardMaterial({ roughness: 0.55, metalness: 0.1, vertexColors: true });
   const mesh = new THREE.InstancedMesh(geo, mat, N);
   mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
   // Initialise all matrices to identity at grid positions
@@ -304,18 +305,19 @@ function drawLattice2D(canvas: HTMLCanvasElement, state: Float32Array) {
   for (const { ix, iy, iz, val } of cells) {
     const px = cx + (ix - iz) * TW;
     const py = cy + (ix + iz) * TH * 0.5 - iy * TH;
-    const intensity = Math.min(1, Math.abs(val) / 6);
-    const alpha = 0.2 + intensity * 0.8;
-    const bright = Math.floor(50 + intensity * 205);
+    const intensity = Math.min(1, Math.abs(val) / 5);
+    const alpha = 0.5 + intensity * 0.5;
+    // Minimum brightness of 120 so even low-intensity cells are clearly visible
+    const bright = Math.floor(120 + intensity * 135);
     ctx.beginPath();
     ctx.moveTo(px, py - TH * 0.5); ctx.lineTo(px + TW * 0.88, py);
     ctx.lineTo(px, py + TH * 0.5); ctx.lineTo(px - TW * 0.88, py);
     ctx.closePath();
     ctx.fillStyle = val > 0
-      ? `rgba(${bright},${Math.floor(bright * 0.18)},${Math.floor(bright * 0.12)},${alpha})`
-      : `rgba(${Math.floor(bright * 0.12)},${Math.floor(bright * 0.22)},${bright},${alpha})`;
+      ? `rgba(${bright},${Math.floor(bright * 0.22)},${Math.floor(bright * 0.15)},${alpha})`
+      : `rgba(${Math.floor(bright * 0.15)},${Math.floor(bright * 0.28)},${bright},${alpha})`;
     ctx.fill();
-    ctx.strokeStyle = "rgba(255,255,255,0.04)"; ctx.lineWidth = 0.5; ctx.stroke();
+    ctx.strokeStyle = "rgba(255,255,255,0.08)"; ctx.lineWidth = 0.5; ctx.stroke();
   }
 }
 
