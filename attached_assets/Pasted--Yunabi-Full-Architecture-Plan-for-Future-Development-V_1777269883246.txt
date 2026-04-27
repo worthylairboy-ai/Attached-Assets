@@ -1,0 +1,4049 @@
+# Yunabi — Full Architecture Plan for Future Development
+
+**Version**: 1.0  
+**Date**: 2026-04-23  
+**Current state**: Stages 1–8 complete (16³ grid, 12-gene genome, kin selection, signals, seasons, 3D viz)  
+**Target**: Open-ended god-game application with real-time 3D rendering, player tools, and deep evolutionary simulation
+
+---
+
+## Table of Contents
+
+1. [Vision](#1-vision)
+2. [Current System Inventory](#2-current-system-inventory)
+3. [Simulation Depth Roadmap — Stages 9–16](#3-simulation-depth-roadmap--stages-916)
+4. [Game Application Architecture](#4-game-application-architecture)
+5. [Rendering Architecture](#5-rendering-architecture)
+6. [Player Interaction System](#6-player-interaction-system)
+7. [Data & Persistence Architecture](#7-data--persistence-architecture)
+8. [Performance Scaling Plan](#8-performance-scaling-plan)
+9. [Tech Stack Decision Matrix](#9-tech-stack-decision-matrix)
+10. [Development Phases & Milestones](#10-development-phases--milestones)
+11. [Module Dependency Map](#11-module-dependency-map)
+12. [Open Questions & Design Decisions](#12-open-questions--design-decisions)
+
+---
+
+## 1. Vision
+
+Yunabi is a **living world simulator** — a 3D artificial ecosystem where physics, evolution, ecology, and chemistry co-evolve without scripted outcomes. As a game, the player is a **silent god**: they can reshape the environment, seed lineages, and observe emergent civilizations of digital organisms, but they cannot directly control any individual agent.
+
+### Core Design Pillars
+
+| Pillar | Meaning |
+|--------|---------|
+| **Emergence over scripting** | No event is pre-authored. Drama comes from system interactions. |
+| **Bidirectional coupling** | Agents shape world. World shapes agents. No one-way flow. |
+| **Legible complexity** | The player can always understand *why* something happened via the viz/UI. |
+| **Infinite replayability** | Every run produces a unique evolutionary history. |
+| **Scientific fidelity** | Hamilton's rule, niche construction, Red Queen — real biology, not metaphors. |
+
+---
+
+## 2. Current System Inventory
+
+### 2.1 Modules
+
+```
+simulation/
+├── phi.py          DiffusionRule, LifelikeRule, RuleChain
+├── grid.py         Grid dataclass — wraps 16³ Ψ numpy array
+├── agents.py       Genome (12 genes), Agent, AgentLayer — all biology
+├── engine.py       Tick orchestration — field → signal → season → agents
+├── emergence.py    Φ (integrated info proxy) + Ω (complexity) metrics
+├── homeostat.py    AdaptiveAI — phase machine, rule switching, event log
+├── viz.py          MultiPanelViz — 3D mplot3d world + 5 side panels
+└── demo_all_layers.py   Entry point
+```
+
+### 2.2 Genome (12 traits, all evolved)
+
+```
+sense_radius      move_bias         eat_rate          metabolic_cost
+reproduce_at      mutation_rate     altruism          predator_bias
+build_rate        memory_weight     signal_sensitivity signal_emit_rate
+```
+
+### 2.3 Active Systems
+
+- **Ψ field CA**: DiffusionRule + LifelikeRule, periodic boundaries, 16³
+- **Trophic ecology**: predator/prey energy transfer via predator_bias gene
+- **Kin selection**: BFS genealogy, Hamilton-weighted altruism
+- **Spatial memory**: EMA voxel values, memory_weight gene, movement bonus
+- **Chemical signals**: food/danger field, emit_rate gene, sensitivity gene
+- **Seasonal cycles**: sin-wave season_factor, spring bloom / winter crisis
+- **Clade tracking**: founding lineage IDs, _clade_history, stacked-area viz
+- **Adaptive AI homeostat**: Ω-gated phase machine, rule switching, credit tracking
+- **3D visualization**: mplot3d scatter layers, auto-rotation, 5 side panels
+
+### 2.4 Known Gaps (before game)
+
+- `build_rate` gene exists in genome but is unused (Stage 9 target)
+- No player input system
+- No save/load
+- No UI layer (all output is matplotlib)
+- Performance ceiling: ~60 ticks/sec at 16³, degrades above 200 agents
+- No speciation with formal reproductive isolation
+- No pathogen/disease dynamics
+- No neural/behavioral evolution beyond genome genes
+
+---
+
+## 3. Simulation Depth Roadmap — Stages 9–16
+
+Each stage is self-contained and adds one major biological or physical system. Order is chosen so each stage builds on the previous.
+
+---
+
+### Stage 9 — Niche Construction (activate `build_rate`)
+
+**What**: Agents with high `build_rate` actively deposit Ψ energy into their current voxel, constructing a habitat. This is true niche construction — organisms engineering their environment.
+
+**Mechanism**:
+```python
+# In agents.py step(), after eating:
+deposit = genome.build_rate * agent.energy * BUILD_EFFICIENCY
+psi[z, y, x] = min(1.0, psi[z, y, x] + deposit)
+agent.energy -= deposit * BUILD_COST_RATIO
+```
+
+**Constants**:
+```python
+BUILD_EFFICIENCY = 0.12   # fraction of deposit that lands in field
+BUILD_COST_RATIO = 0.40   # energy cost per unit deposited
+```
+
+**Selection pressure**: Agents that build rich voxels attract their own offspring (memory-guided), creating hereditary habitat. Clades that build outcompete clades that don't, *if* they also have memory to exploit what they build.
+
+**Viz addition**: Highlight voxels above a "constructed" threshold with a distinct color (gold tint in 3D world).
+
+**Genome interaction**: `build_rate × memory_weight` is the key trait pair — building without memory wastes energy. Selection should drive co-evolution of both.
+
+---
+
+### Stage 10 — Epidemic Dynamics
+
+**What**: A pathogen field spreads between co-located agents. New genome gene `immunity` determines resistance. Creates evolutionary arms race between host and pathogen fitness.
+
+**New structures**:
+```python
+# engine.py
+self.pathogen_field = np.zeros(shape, dtype=np.float32)  # per-voxel pathogen load
+
+# Constants
+PATHOGEN_SPREAD  = 0.18   # spread rate to adjacent agents
+PATHOGEN_DECAY   = 0.96   # per-tick decay
+PATHOGEN_DAMAGE  = 0.04   # energy cost per unit pathogen exposure
+PATHOGEN_SEED_P  = 0.001  # spontaneous emergence probability per tick
+```
+
+**Genome addition** (gene 13):
+```python
+immunity: float   # range [0.0, 1.0] — reduces pathogen damage
+```
+
+**Mechanism**:
+```python
+# pathogen spreads from agent to voxel:
+pathogen_field[pos] += (1.0 - genome.immunity) * PATHOGEN_SPREAD
+# damage:
+agent.energy -= pathogen_field[pos] * (1.0 - genome.immunity) * PATHOGEN_DAMAGE
+```
+
+**Evolutionary dynamics**: Low-immunity agents die during outbreaks → immunity gene rises. High-immunity has metabolic cost (tradeoff via metabolic_cost gene co-evolution). Predators spread pathogen faster (touching more prey).
+
+**Viz addition**: Pathogen field shown as dark purple haze in 3D world. Sidebar panel: "epidemic curve" — pathogen load over time with vertical lines at peak events.
+
+---
+
+### Stage 11 — Territorial Marking
+
+**What**: Agents emit a territory signal (separate from food/danger signal) proportional to their `build_rate`. Agents prefer voxels with their own clade's chemical signature, repel from rival-clade zones.
+
+**Mechanism**: Add `territory_field` array (same shape, one channel per top-N clades is too expensive — instead encode as signed: positive = current dominant clade ID modulo 1.0, negative = rival).
+
+**Simpler approach**: Use signal_field's existing infrastructure with a third valence:
+```python
+# When agent deposits Ψ (build), also emit territory signal
+# encoded as: own clade_id / MAX_CLADE_ID → unique float in (0,1)
+territory_field[pos] = clamp(territory_field[pos] * 0.95 + clade_signal * 0.05)
+```
+
+**Movement scoring**:
+```python
+own_territory = abs(territory_field[cand] - clade_signal) < 0.1
+score += (0.3 if own_territory else -0.1) * genome.build_rate
+```
+
+**Selection pressure**: Clades with co-evolved `build_rate` + `signal_emit_rate` hold territory. Predators invade; defenders resist. Creates spatial clade boundaries visible in 3D viz.
+
+---
+
+### Stage 12 — Reproductive Isolation & Formal Speciation
+
+**What**: Currently "species" is just genome distance. True speciation requires reproductive isolation — agents from diverged lineages cannot successfully mate even if nearby.
+
+**Mechanism**:
+- Add `species_key: int` to Agent (derived from genome at birth, not inherited directly)
+- `species_key = hash(tuple(round(g, 1) for g in genome)) & 0xFFFF`
+- Mate selection requires `abs(self.species_key - mate.species_key) < SPECIES_COMPAT_THRESH`
+
+**Constants**:
+```python
+SPECIES_COMPAT_THRESH = 800   # out of 65535 — narrow window
+```
+
+**Tracking**:
+```python
+# AgentLayer tracks formal species differently from clade
+self._species_registry: dict[int, int] = {}  # species_key → founding tick
+self._species_pop: dict[int, int] = {}        # species_key → current count
+```
+
+**Speciation events**: When a new `species_key` appears with >3 members and no ancestor in registry → log as "speciation event." When all members die → "extinction event."
+
+**Viz**: Phylogeny panel showing species tree with branch points at speciation ticks.
+
+---
+
+### Stage 13 — Red Queen Dynamics (Co-evolutionary Arms Race)
+
+**What**: Track the co-evolutionary "chase" between predators and prey — predator_bias in predators vs defensive genome traits in prey. Measure and visualize the Red Queen treadmill.
+
+**Metrics**:
+```python
+# Each tick, compute:
+pred_genomes = [a.genome for a in agents if a.genome.predator_bias > 0.65]
+prey_genomes  = [a.genome for a in agents if a.genome.predator_bias < 0.35]
+
+pred_avg_eat  = mean(g.eat_rate for g in pred_genomes)
+prey_avg_metab = mean(g.metabolic_cost for g in prey_genomes)
+prey_avg_speed = mean(g.move_bias for g in prey_genomes)
+
+self._red_queen_log.append({
+    "t": t,
+    "pred_eat": pred_avg_eat,
+    "prey_flee": prey_avg_speed,
+    "prey_metab": prey_avg_metab,
+})
+```
+
+**Detection**: When `prey_avg_speed` increases within 20 ticks of `pred_avg_eat` increase → log "arms race phase."
+
+**Viz**: Dedicated panel showing rolling-window correlation between predator offense and prey defense traits. Oscillation = Red Queen active.
+
+---
+
+### Stage 14 — Multi-level Selection & Superorganisms
+
+**What**: Clades that cooperate internally (high altruism between kin) can outcompete clades where members defect. Measure group-level vs individual-level selection pressure separately.
+
+**Mechanism**: Price equation decomposition — partition fitness variance into within-group and between-group components each tick.
+
+```python
+def _price_decomposition(self):
+    # Group agents by clade
+    groups = {}
+    for a in self.agents:
+        groups.setdefault(a.clade_id, []).append(a)
+    
+    grand_mean_fitness = mean(a.energy for a in self.agents)
+    
+    between_group_var = 0.0
+    within_group_var  = 0.0
+    
+    for clade_id, members in groups.items():
+        group_mean = mean(a.energy for a in members)
+        between_group_var += (group_mean - grand_mean_fitness) ** 2
+        within_group_var  += mean((a.energy - group_mean) ** 2 for a in members)
+    
+    return between_group_var, within_group_var
+```
+
+**Display**: Ratio `between / (between + within)` plotted over time. Rises → group selection dominant (superorganism emergence). Falls → individual selection dominant (defection wave).
+
+---
+
+### Stage 15 — Neural Behavioral Evolution
+
+**What**: Replace fixed movement scoring with an evolved small neural network. Each agent carries a tiny weight matrix (e.g., 6-input → 4-hidden → 1-output) that evolves alongside the genome.
+
+**Architecture**:
+```python
+@dataclass
+class NeuralController:
+    W1: np.ndarray   # shape (4, 6) — hidden layer weights
+    W2: np.ndarray   # shape (1, 4) — output weights
+    
+    def forward(self, inputs: np.ndarray) -> float:
+        h = np.tanh(self.W1 @ inputs)
+        return float(np.tanh(self.W2 @ h))
+```
+
+**Inputs (6)**:
+```
+[psi_current, psi_gradient_max, signal_value, memory_best, 
+ nearest_kin_dist, nearest_predator_dist]
+```
+
+**Output**: Movement weight modifier (multiplied with genome.move_bias).
+
+**Evolution**: Weights mutate as flat vector with genome.mutation_rate. Crossover: uniform mix of parent weight matrices.
+
+**Consequence**: Agents can develop learned behavioral strategies that can't be captured by fixed scoring — e.g., "wait near memory peak until signal clears, then move."
+
+---
+
+### Stage 16 — Macro-evolution Events & Geological Time
+
+**What**: Periodic catastrophic events that reset parts of the field, forcing rapid evolutionary response. Creates punctuated equilibrium.
+
+**Event types**:
+```python
+MACRO_EVENTS = [
+    {"name": "IMPACT",    "period": 500,  "effect": "zero 40% of voxels randomly"},
+    {"name": "ICE_AGE",   "period": 800,  "effect": "season_amplitude *= 2.0 for 100 ticks"},
+    {"name": "VOLCANIC",  "period": 650,  "effect": "inject pathogen_field=1.0 in 3×3 zone"},
+    {"name": "MIGRATION", "period": 300,  "effect": "teleport 10% of agents to random positions"},
+    {"name": "BLOOM",     "period": 200,  "effect": "inject Ψ=1.0 in 4×4 zone — adaptive radiation"},
+]
+```
+
+**Detection**: After each event, measure genome diversity change over next 50 ticks. Large jump = "adaptive radiation" logged. Convergence = "evolutionary bottleneck" logged.
+
+---
+
+## 4. Game Application Architecture
+
+### 4.1 Top-Level Architecture
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                         GAME APPLICATION                             │
+│                                                                      │
+│  ┌──────────────┐    ┌──────────────┐    ┌──────────────────────┐   │
+│  │  SIMULATION  │    │  GAME STATE  │    │  RENDER ENGINE       │   │
+│  │  CORE        │◄──►│  LAYER       │◄──►│                      │   │
+│  │              │    │              │    │  Three.js (web)      │   │
+│  │  agents.py   │    │  world.py    │    │  OR moderngl (native)│   │
+│  │  engine.py   │    │  player.py   │    │  OR Godot 4          │   │
+│  │  homeostat   │    │  events.py   │    │                      │   │
+│  └──────┬───────┘    └──────┬───────┘    └──────────┬───────────┘   │
+│         │                  │                        │               │
+│         ▼                  ▼                        ▼               │
+│  ┌──────────────────────────────────────────────────────────────┐   │
+│  │                     EVENT BUS                                │   │
+│  │  simulation events → game events → UI events → render events│   │
+│  └──────────────────────────────────────────────────────────────┘   │
+│                                                                      │
+│  ┌──────────────┐    ┌──────────────┐    ┌──────────────────────┐   │
+│  │  UI LAYER    │    │  PERSISTENCE │    │  ANALYTICS           │   │
+│  │              │    │              │    │                      │   │
+│  │  HUD         │    │  save.py     │    │  evolution_log.py    │   │
+│  │  Tool palette│    │  SQLite DB   │    │  genome_history.py   │   │
+│  │  Inspector   │    │  snapshots   │    │  phylogeny_tree.py   │   │
+│  └──────────────┘    └──────────────┘    └──────────────────────┘   │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+### 4.2 New Modules Required
+
+```
+game/
+├── world.py          World class — wraps Engine, adds game-layer state
+├── player.py         PlayerState — tool selection, cooldowns, resource budget
+├── events.py         EventBus — pub/sub between all systems
+├── tools.py          All player tool implementations
+├── ui/
+│   ├── hud.py        Heads-up display overlay
+│   ├── inspector.py  Agent/genome inspector panel
+│   ├── narrator.py   Event narrative text generator
+│   └── timeline.py   Evolutionary history timeline
+├── persistence/
+│   ├── save.py       World serialization/deserialization
+│   ├── snapshot.py   Lightweight periodic snapshots
+│   └── schema.py     Data schema definitions
+├── analytics/
+│   ├── phylogeny.py  Full phylogenetic tree reconstruction
+│   ├── diversity.py  Shannon diversity, Simpson index over time
+│   └── redqueen.py   Arms race detection and logging
+└── render/
+    ├── renderer.py   Abstract renderer interface
+    ├── mpl_renderer.py   Current matplotlib implementation
+    ├── gl_renderer.py    OpenGL/moderngl implementation
+    └── web_renderer.py   Three.js bridge (WebSocket state push)
+```
+
+### 4.3 World Class (new top-level)
+
+```python
+class World:
+    """
+    Game-layer wrapper around Engine.
+    Adds: player state, event bus, tool system, persistence.
+    """
+    def __init__(self, config: WorldConfig):
+        self.engine   = Engine(...)
+        self.player   = PlayerState()
+        self.events   = EventBus()
+        self.narrator = Narrator(self.events)
+        self.t        = 0
+        self._running = False
+    
+    def tick(self):
+        prev_phase = self.engine.homeostat.phase
+        self.engine.step()
+        self.t += 1
+        
+        # Fire events from engine state changes
+        if self.engine.homeostat.phase != prev_phase:
+            self.events.fire("phase_change", {...})
+        
+        # Check player tool cooldowns
+        self.player.tick()
+        
+        # Periodic snapshot
+        if self.t % 100 == 0:
+            self._snapshot()
+    
+    def apply_tool(self, tool_id: str, params: dict):
+        tool = self.player.get_tool(tool_id)
+        if tool.can_use(self.player):
+            tool.apply(self.engine, params)
+            self.player.spend(tool.cost)
+            self.events.fire("tool_used", {"tool": tool_id, "params": params})
+```
+
+---
+
+## 5. Rendering Architecture
+
+### 5.1 Renderer Interface (abstract)
+
+```python
+class Renderer(ABC):
+    @abstractmethod
+    def init(self, world: World) -> None: ...
+    
+    @abstractmethod
+    def frame(self, world: World) -> None: ...
+    
+    @abstractmethod
+    def on_player_input(self, event) -> dict | None: ...
+    
+    @abstractmethod
+    def shutdown(self) -> None: ...
+```
+
+All three rendering backends implement this interface. Switching renderer = one config change.
+
+### 5.2 Option A — moderngl (Python native, best for development)
+
+```
+Advantages:
+  - Same Python process as simulation — no serialization
+  - Full OpenGL 4.x — compute shaders possible
+  - Cross-platform (Windows/Mac/Linux)
+  - 60fps at 32³ grid with 1000 agents
+
+Disadvantages:
+  - Requires writing GLSL shaders
+  - UI needs Dear ImGui (pyimgui) or custom
+  - Harder to deploy (OpenGL driver dependency)
+
+Rendering pipeline:
+  1. Upload Ψ field as 3D texture (GL_TEXTURE_3D)
+  2. Ray-march through texture in fragment shader → volumetric field
+  3. Agents as instanced point sprites (one draw call for all)
+  4. Signal field as additive blended second pass
+  5. UI overlay via pyimgui
+```
+
+**Key shaders**:
+```glsl
+// fragment shader — Ψ field ray marching
+uniform sampler3D psi_field;
+void main() {
+    vec3 ray = normalize(frag_pos - camera_pos);
+    float accumulated = 0.0;
+    for (int i = 0; i < 64; i++) {
+        vec3 sample_pos = camera_pos + ray * float(i) * STEP;
+        float psi = texture(psi_field, sample_pos).r;
+        if (psi > 0.35) accumulated += psi * 0.04;
+    }
+    frag_color = vec4(plasma_color(accumulated), accumulated);
+}
+```
+
+### 5.3 Option B — Three.js via WebSocket (best for distribution)
+
+```
+Architecture:
+  Python sim ──WebSocket──► Browser (Three.js)
+  Browser input ──WebSocket──► Python sim
+
+State push (every N ticks):
+{
+  "t": 142,
+  "psi_sparse": [[z,y,x,val], ...],      // only voxels > threshold
+  "signal_sparse": [[z,y,x,val], ...],
+  "agents": [[x,y,z,predator_bias,energy,clade_id], ...],
+  "events": [...],
+  "stats": {...}
+}
+
+Three.js render:
+  - InstancedMesh for agents (one draw call)
+  - Points for Ψ field voxels
+  - AdditiveBlending for signal halos
+  - OrbitControls for camera
+  - CSS2D labels for event annotations
+```
+
+**Bandwidth**: ~50KB per frame at 200 agents, 16³ grid → fine at 10fps push rate.
+
+### 5.4 Option C — Godot 4 (best long-term, hardest)
+
+```
+Architecture:
+  Python sim ──Unix socket or shared memory──► GDScript bridge ──► Godot scene
+
+Advantages:
+  - Full game engine: physics, audio, input, UI nodes
+  - Deploy to Windows/Mac/Linux/Web in one click
+  - GDExtension allows calling Python C extensions directly
+
+Disadvantages:
+  - Requires GDScript/C++ bridge layer
+  - Simulation must run in separate thread
+  - Significant integration work (~3 weeks)
+```
+
+### 5.5 3D Scene Design (applies to all backends)
+
+```
+Scene graph:
+  World (root)
+  ├── PsiCloud          — volumetric Ψ field, plasma colormap
+  │   └── shader: threshold filter + random subsample
+  ├── SignalHalos       — food (blue) + danger (red) point sprites
+  ├── AgentInstances    — one point/sphere per agent, colored by predator_bias
+  │   └── shader: RdYlGn_r colormap, edge outline
+  ├── TerritoryOverlay  — clade territory zones (Stage 11+)
+  ├── PathogenHaze      — dark purple volumetric (Stage 10+)
+  ├── Camera            — orbit at elev=22°, auto-rotate 0.5°/frame
+  └── UI
+      ├── HUD           — top bar: t, pop, spp, season, phase
+      ├── SidePanel     — charts and genome inspector
+      ├── EventFeed     — scrolling narrative on right
+      └── ToolPalette   — bottom tool selection bar
+```
+
+---
+
+## 6. Player Interaction System
+
+### 6.1 Tool Registry
+
+```python
+TOOLS = {
+    "psi_inject": PSIInjectTool(
+        radius=2,
+        amount=0.5,
+        cost=10,          # player resource units
+        cooldown=5,       # ticks between uses
+        description="Inject Ψ energy into a voxel region"
+    ),
+    "psi_drain": PSIDrainTool(
+        radius=2,
+        amount=-0.4,
+        cost=8,
+        cooldown=5,
+    ),
+    "seed_agent": SeedAgentTool(
+        cost=25,
+        cooldown=20,
+        description="Place a new agent with chosen genome"
+    ),
+    "clade_stamp": CladeStampTool(
+        n_agents=5,
+        cost=50,
+        cooldown=50,
+        description="Found a new lineage (5 agents, same clade)"
+    ),
+    "predator_drop": PredatorDropTool(
+        cost=30,
+        cooldown=30,
+        description="Inject apex predator into ecosystem"
+    ),
+    "plague": PlagueTool(
+        energy_fraction=0.1,
+        cost=40,
+        cooldown=100,
+        description="Reduce all agents in region to 10% energy"
+    ),
+    "rule_switch": RuleSwitchTool(
+        cost=60,
+        cooldown=200,
+        description="Manually trigger CA rule switch"
+    ),
+    "freeze_zone": FreezeZoneTool(
+        cost=35,
+        cooldown=50,
+        description="Lock voxel region — no diffusion, stable food"
+    ),
+    "gene_nudge": GeneNudgeTool(
+        cost=45,
+        cooldown=80,
+        description="Shift one gene value ±0.1 across all living agents"
+    ),
+    "observe": ObserveTool(
+        cost=0,
+        cooldown=0,
+        description="Pin agent inspector — track genome and lineage"
+    ),
+    "time_skip": TimeSkipTool(
+        ticks=100,
+        cost=0,
+        cooldown=0,
+        description="Run 100 ticks headless (fast-forward)"
+    ),
+}
+```
+
+### 6.2 Player Resource System
+
+```python
+@dataclass
+class PlayerState:
+    essence: float = 100.0          # spendable resource ("divine essence")
+    essence_regen: float = 0.5      # per tick regen
+    essence_cap: float = 200.0
+    
+    unlocked_tools: set = field(default_factory=lambda: {"psi_inject", "observe"})
+    tool_cooldowns: dict = field(default_factory=dict)
+    
+    # Unlock tracking
+    emergence_events_seen: int = 0
+    extinctions_seen: int = 0
+    ticks_survived: int = 0
+    rule_switches_seen: int = 0
+    
+    def tick(self):
+        self.essence = min(self.essence_cap, self.essence + self.essence_regen)
+        for tool in self.tool_cooldowns:
+            self.tool_cooldowns[tool] = max(0, self.tool_cooldowns[tool] - 1)
+        self._check_unlocks()
+    
+    def _check_unlocks(self):
+        UNLOCK_CONDITIONS = {
+            "psi_drain":      lambda s: s.ticks_survived >= 50,
+            "seed_agent":     lambda s: s.emergence_events_seen >= 1,
+            "clade_stamp":    lambda s: s.extinctions_seen >= 1,
+            "predator_drop":  lambda s: s.ticks_survived >= 200,
+            "plague":         lambda s: s.extinctions_seen >= 2,
+            "rule_switch":    lambda s: s.rule_switches_seen >= 1,
+            "freeze_zone":    lambda s: s.ticks_survived >= 150,
+            "gene_nudge":     lambda s: s.ticks_survived >= 500,
+            "time_skip":      lambda s: s.ticks_survived >= 100,
+        }
+        for tool, condition in UNLOCK_CONDITIONS.items():
+            if tool not in self.unlocked_tools and condition(self):
+                self.unlocked_tools.add(tool)
+```
+
+### 6.3 Progression — Unlock Tree (visual)
+
+```
+[START]
+   │
+   ├─ psi_inject (unlocked at start)
+   ├─ observe    (unlocked at start)
+   │
+   ├─ [t≥50]────────────── psi_drain
+   │
+   ├─ [1st emergence]───── seed_agent
+   │                           │
+   │                       [t≥200]───── predator_drop
+   │
+   ├─ [1st extinction]──── clade_stamp
+   │                           │
+   │                       [2nd extinction]── plague
+   │
+   ├─ [1st rule switch]─── rule_switch
+   │
+   ├─ [t≥150]───────────── freeze_zone
+   │
+   ├─ [t≥100]───────────── time_skip
+   │
+   └─ [t≥500]───────────── gene_nudge
+```
+
+---
+
+## 7. Data & Persistence Architecture
+
+### 7.1 Save File Structure
+
+```
+world_save/
+├── manifest.json         version, grid_size, t, seed, playtime
+├── field_state.npz       Ψ + signal + pathogen fields (compressed numpy)
+├── agents.json           all agent states + genomes + memory
+├── lineage.json          full _lineage dict + _clade_history
+├── homeostat.json        phase, credit dict, event log
+├── player.json           essence, unlocks, cooldowns
+└── snapshots/
+    ├── t0000.npz         lightweight field-only snapshots every 100 ticks
+    ├── t0100.npz
+    └── ...
+```
+
+**Save size estimates** (16³ grid, 200 agents):
+
+| File | Uncompressed | Gzipped |
+|------|-------------|---------|
+| field_state.npz | ~50KB | ~20KB |
+| agents.json | ~120KB | ~30KB |
+| lineage.json | ~80KB | ~15KB |
+| Total | ~250KB | ~65KB |
+
+### 7.2 Serialization Protocol
+
+```python
+class WorldSave:
+    @staticmethod
+    def save(world: World, path: str) -> None:
+        os.makedirs(path, exist_ok=True)
+        eng = world.engine
+        al  = eng.agent_layer
+        
+        # Fields: compressed numpy
+        np.savez_compressed(
+            f"{path}/field_state",
+            psi=eng.grid.psi,
+            signal=eng.signal_field,
+            pathogen=getattr(eng, "pathogen_field", None),
+        )
+        
+        # Agents: JSON
+        agents_data = [
+            {
+                "id":         a.id,
+                "pos":        a.pos.tolist(),
+                "energy":     float(a.energy),
+                "age":        int(a.age),
+                "clade_id":   int(a.clade_id),
+                "parent_ids": list(a.parent_ids),
+                "genome":     a.genome._asdict(),
+                "mem":        {str(k): float(v) for k, v in a._mem.items()},
+            }
+            for a in al.agents
+        ]
+        with open(f"{path}/agents.json", "w") as f:
+            json.dump(agents_data, f)
+        
+        # Lineage: JSON
+        lineage_data = {
+            "lineage":       {str(k): list(v) for k, v in al._lineage.items()},
+            "clade_history": al._clade_history[-500:],
+            "kin_total":     al._kin_energy_total,
+            "stranger_total":al._stranger_energy_total,
+        }
+        with open(f"{path}/lineage.json", "w") as f:
+            json.dump(lineage_data, f)
+```
+
+### 7.3 Analytics Database (SQLite)
+
+For long-running sessions, append key metrics to a local SQLite DB for retrospective analysis and charting:
+
+```sql
+CREATE TABLE tick_stats (
+    t               INTEGER PRIMARY KEY,
+    pop             INTEGER,
+    species_count   INTEGER,
+    avg_fitness     REAL,
+    omega           REAL,
+    phi             REAL,
+    season_factor   REAL,
+    kin_pct         REAL,
+    pathogen_load   REAL,
+    homeostat_phase TEXT
+);
+
+CREATE TABLE genome_snapshots (
+    t           INTEGER,
+    clade_id    INTEGER,
+    gene        TEXT,
+    mean_val    REAL,
+    std_val     REAL,
+    PRIMARY KEY (t, clade_id, gene)
+);
+
+CREATE TABLE events (
+    t           INTEGER,
+    event_type  TEXT,
+    detail      TEXT
+);
+
+CREATE TABLE speciation_log (
+    t           INTEGER,
+    species_key INTEGER,
+    event       TEXT,   -- 'origin' or 'extinction'
+    pop_at_event INTEGER
+);
+```
+
+Write every 10 ticks. At 60 ticks/sec, this produces ~20KB/minute — manageable indefinitely.
+
+---
+
+## 8. Performance Scaling Plan
+
+### 8.1 Bottleneck Profile (current 16³)
+
+| Operation | Time/tick | Scaling | Priority |
+|-----------|----------|---------|---------|
+| Ψ field CA step | ~0.3ms | O(N³) | Medium |
+| Agent movement scoring | ~1.2ms | O(A × S) | High |
+| Kin BFS per altruism call | ~0.8ms | O(A × D) | High |
+| Signal field decay | ~0.1ms | O(N³) | Low |
+| Viz frame render | ~50ms | O(A + N) | High |
+
+**A** = agents, **S** = candidates per move, **D** = BFS depth, **N** = grid side length.
+
+### 8.2 Optimization Targets by Grid Size
+
+**16³ → 32³** (priority):
+
+1. **Vectorize movement scoring**: Replace per-agent Python loop with batch numpy operation.
+   ```python
+   # Instead of: for agent in agents: score = ...
+   # Build candidate position tensor (A, K, 3) where K = n_candidates
+   # Compute psi[candidates] via fancy indexing in one call
+   psi_vals = psi[cand_z, cand_y, cand_x]  # shape (A, K)
+   scores = psi_vals * move_bias[:, None]   # broadcast
+   ```
+
+2. **Spatial hash for neighbor lookup**: Replace O(A²) distance checks with a spatial hash grid updated once per tick. Neighbor lookup becomes O(1) amortized.
+   ```python
+   # grid cell = voxel position (already discrete)
+   # self._pos_hash: dict[tuple, list[Agent]]
+   # built once per tick in O(A), queried in O(1)
+   ```
+
+3. **Lazy BFS for kin**: Cache relatedness values — `(id_a, id_b)` pairs don't change between ticks unless one dies. Invalidate only on birth/death.
+
+4. **Ψ field convolution**: Replace neighbor loop with `scipy.ndimage.convolve` — C extension, much faster.
+   ```python
+   kernel = np.array([[[0,0,0],[0,1,0],[0,0,0]],
+                       [[0,1,0],[1,0,1],[0,1,0]],
+                       [[0,0,0],[0,1,0],[0,0,0]]]) / 6.0
+   neighbor_mean = convolve(psi, kernel, mode='wrap')
+   psi = psi * (1 - LEAK) + ALPHA * neighbor_mean * (1 - psi)
+   ```
+
+**32³ → 64³** (longer term):
+
+5. **Cython or Numba for agent loops**: JIT-compile the inner tick loop. 10–50x speedup over pure Python.
+
+6. **C extension for BFS**: The `_ancestors_at_depth()` BFS is the most expensive single call. Write as C extension via ctypes or Cython.
+
+7. **GPU field computation**: Upload Ψ and signal fields to GPU as textures. Compute CA step via compute shader. Read back only sparse non-zero voxels.
+
+**64³ → 128³** (Rust port):
+
+8. **Full Rust port** of simulation core (`phi`, `grid`, `agents`). Keep Python for scripting/tools. Use PyO3 for Python bindings. Rust gives 100–1000x field ops, 10–50x agent ops.
+
+### 8.3 Target Performance Budgets
+
+| Grid | Agents | Target tick rate | Approach |
+|------|--------|-----------------|---------|
+| 16³ | 30–200 | 60 ticks/sec | Current (pure numpy) |
+| 32³ | 100–800 | 30 ticks/sec | Spatial hash + convolution |
+| 64³ | 500–5000 | 10 ticks/sec | Numba/Cython |
+| 128³ | 2000–20000 | 5 ticks/sec | Rust core |
+
+---
+
+## 9. Tech Stack Decision Matrix
+
+### 9.1 Simulation Core
+
+| Option | Pros | Cons | Verdict |
+|--------|------|------|---------|
+| **Python + numpy** (current) | Fast dev, easy debug | Slow at scale | Keep for ≤32³ |
+| Python + Numba | 10–50x faster, same code | JIT warmup, limited features | Use for 32–64³ |
+| Python + C extension | Maximum Python-compatible speed | Write C, harder debug | Use for BFS kin |
+| Rust + PyO3 | 100x+ faster, safe, parallel | Port effort (~3 weeks) | Target for 64³+ |
+
+### 9.2 Rendering
+
+| Option | Pros | Cons | Verdict |
+|--------|------|------|---------|
+| **matplotlib** (current) | Zero deps, works now | Slow, ugly, no interaction | Keep for dev only |
+| moderngl | Fast, full OpenGL, same process | Write GLSL, manual UI | Best for desktop app |
+| Three.js + WebSocket | Beautiful, deployable, browser | Python↔JS bridge | Best for distribution |
+| Godot 4 | Full game engine, deploy everywhere | Steep integration | Best long-term |
+
+### 9.3 UI Framework
+
+| Option | Context | Choice |
+|--------|---------|--------|
+| pyimgui | moderngl path | Immediate mode UI, integrates directly with GL context |
+| HTML/CSS | Three.js path | Native browser UI, any framework (React/Svelte) |
+| Godot UI nodes | Godot path | Built-in, declarative, scriptable |
+
+### 9.4 Persistence
+
+| Option | Use case |
+|--------|---------|
+| JSON + npz | World save files — human-readable + compressed arrays |
+| SQLite | Analytics DB — time-series metrics, speciation log |
+| HDF5 (optional) | Large-world saves (64³+) — chunked, compressed, fast partial reads |
+
+---
+
+## 10. Development Phases & Milestones
+
+### Phase 0 — Simulation Depth (Stages 9–12)
+**Goal**: Richer biology before building the game shell.  
+**Estimate**: 2–3 weeks
+
+```
+Week 1:
+  □ Stage 9: Niche construction (activate build_rate)
+  □ Stage 10: Epidemic dynamics + immunity gene
+  
+Week 2:
+  □ Stage 11: Territorial marking
+  □ Stage 12: Reproductive isolation + formal speciation
+  
+Week 3:
+  □ Stage 13: Red Queen metrics + arms race detection
+  □ Test run: 1000 ticks headless, verify all systems stable
+  □ Profiling: identify top 3 bottlenecks at current scale
+```
+
+### Phase 1 — Performance Foundation
+**Goal**: Hit 30 ticks/sec at 32³ with 500 agents.  
+**Estimate**: 1–2 weeks
+
+```
+  □ Vectorize movement scoring (batch numpy)
+  □ Spatial hash for neighbor lookup
+  □ scipy.ndimage.convolve for Ψ field
+  □ Lazy BFS cache for relatedness
+  □ Benchmark: confirm 30 ticks/sec at 32³
+```
+
+### Phase 2 — Game Shell (Python + moderngl)
+**Goal**: First playable game prototype with player input.  
+**Estimate**: 3–4 weeks
+
+```
+Week 1:
+  □ moderngl window + basic OpenGL scene
+  □ Ψ field as instanced points (upgrade from matplotlib)
+  □ Agent instanced mesh (60fps at 500 agents)
+  
+Week 2:
+  □ PlayerState + tool registry
+  □ Mouse/keyboard input → tool dispatch
+  □ PSI inject + drain tools (click to apply)
+  □ HUD overlay (pyimgui): t, pop, spp, season
+  
+Week 3:
+  □ Seed agent + clade stamp tools
+  □ Agent inspector (click agent → show genome)
+  □ Event narrative feed (right side text)
+  
+Week 4:
+  □ Save/load (JSON + npz)
+  □ Unlock progression system
+  □ Polish: tooltips, keyboard shortcuts, pause
+```
+
+### Phase 3 — Analytics & Visualization Depth
+**Goal**: Player can understand evolutionary history at a glance.  
+**Estimate**: 2–3 weeks
+
+```
+  □ Phylogenetic tree panel (speciation/extinction events)
+  □ Red Queen chart (predator/prey trait correlation)
+  □ Price equation decomposition panel (multi-level selection)
+  □ Genome diversity heatmap (all 12 genes, all agents, over time)
+  □ SQLite analytics DB + offline export (CSV/JSON)
+```
+
+### Phase 4 — Deep Simulation (Stages 14–16)
+**Goal**: Neural evolution and macro-events make runs dramatically different.  
+**Estimate**: 3–4 weeks
+
+```
+  □ Stage 14: Multi-level selection (Price equation)
+  □ Stage 15: Neural behavioral evolution (6→4→1 network)
+  □ Stage 16: Geological events (impacts, ice ages, blooms)
+  □ 32³ grid → default world size
+  □ Full 1000-tick regression test at 32³
+```
+
+### Phase 5 — Distribution
+**Goal**: Something you can share and play without installing Python.  
+**Estimate**: 2–3 weeks
+
+```
+Option A (fastest):
+  □ PyInstaller bundle (Windows exe, Mac .app)
+  □ Include Python + all deps in bundle
+  
+Option B (best UX):
+  □ FastAPI server + Three.js browser frontend
+  □ WebSocket state push at 10fps
+  □ Deploy to single machine, access from browser
+  
+Option C (longest term):
+  □ Godot 4 integration
+  □ Rust sim core via GDExtension
+  □ Ship on Steam / itch.io
+```
+
+### Phase 6 — Multiplayer (optional, very long term)
+**Goal**: Multiple players, same world, competing interventions.
+
+```
+  □ Server: central simulation process
+  □ Clients: each player has own PlayerState + essence
+  □ Conflict resolution: tool effects are additive (no exclusive locks)
+  □ Shared event feed — see other players' interventions
+  □ WebSocket multicast for state sync
+```
+
+---
+
+## 11. Module Dependency Map
+
+```
+demo_all_layers.py
+    └── World (game/world.py)
+            ├── Engine (engine.py)
+            │       ├── Grid (grid.py)
+            │       │       └── phi.py (DiffusionRule, LifelikeRule)
+            │       ├── AgentLayer (agents.py)
+            │       │       └── Genome, Agent
+            │       ├── Homeostat (homeostat.py)
+            │       │       └── emergence.py (Φ, Ω)
+            │       └── [signal_field, pathogen_field, season_factor]
+            ├── PlayerState (game/player.py)
+            │       └── Tools (game/tools.py)
+            ├── EventBus (game/events.py)
+            │       └── Narrator (game/ui/narrator.py)
+            └── Persistence (game/persistence/save.py)
+    └── Renderer (game/render/renderer.py)
+            ├── MplRenderer (game/render/mpl_renderer.py) — current
+            ├── GLRenderer  (game/render/gl_renderer.py)  — Phase 2
+            └── WebRenderer (game/render/web_renderer.py) — Phase 5B
+```
+
+---
+
+## 12. Open Questions & Design Decisions
+
+These require explicit decisions before implementing the relevant phase:
+
+| # | Question | Options | Depends on |
+|---|----------|---------|-----------|
+| 1 | What is the player's resource called? | "essence", "influence", "divine energy" | Phase 2 start |
+| 2 | Should the player have a win/fail state? | Pure sandbox vs. "civilization score" | Phase 2 design |
+| 3 | Neural network size for Stage 15? | 6→4→1 (tiny) vs. 8→8→4→1 (small) | Stage 15 |
+| 4 | What triggers pathogen spontaneous emergence? | Random per-tick probability vs. player-controlled | Stage 10 |
+| 5 | Should territory signal be per-clade or binary (mine/not-mine)? | Per-clade = richer, binary = faster | Stage 11 |
+| 6 | Default grid size for shipped game? | 16³ (safe) vs. 32³ (target) vs. 64³ (ambitious) | Phase 1 perf |
+| 7 | Rendering target? | moderngl (native) vs. Three.js (web) | Phase 2 start |
+| 8 | Should essence regenerate over time or only from sim events? | Passive regen vs. event rewards | Phase 2 design |
+| 9 | What makes a run "complete"? | Time limit vs. ecological stability vs. open-ended | Core design |
+| 10 | Should multi-player be a launch feature or post-launch? | Scope decision | Phase 6 |
+
+---
+
+## Summary: What to Build Next
+
+**Immediate** (next session): Stage 9 — Niche Construction. `build_rate` is already in the genome; activating it completes the genotype↔phenotype loop where every gene has visible behavior.
+
+**Short term** (1 month): Stages 9–12 + performance pass. Richer biology first, then performance to support it.
+
+**Medium term** (3 months): Game shell with moderngl or Three.js, player tools, save/load. First playable prototype.
+
+**Long term** (6–12 months): Stages 14–16, 32³ default grid, distribution bundle, optional Godot port.
+
+---
+
+---
+
+## 13. Simulation Depth Roadmap — Stages 17–25
+
+These stages push beyond ecology into cognition, culture, and macro-evolutionary transitions. Each one is optional — the game is playable without them, but each adds a new class of emergent phenomena.
+
+---
+
+### Stage 17 — Collective Intelligence & Swarm Behavior
+
+**What**: Groups of agents with compatible genomes spontaneously form coordinated swarms. No central control — coordination emerges from local signal-following.
+
+**Mechanism**: When ≥4 agents of the same clade occupy adjacent voxels and all have `signal_sensitivity > 0.6`, they enter "swarm mode" — their movement scores are averaged across the group, effectively acting as a single decision unit.
+
+```python
+SWARM_MIN_SIZE      = 4
+SWARM_SENSITIVITY   = 0.6   # minimum signal_sensitivity to qualify
+SWARM_COHESION      = 0.25  # pull toward swarm centroid
+
+def _swarm_step(self, group: list[Agent], psi, sig):
+    centroid = np.mean([a.pos for a in group], axis=0)
+    # Each agent's score gets a cohesion bonus toward centroid
+    for agent in group:
+        toward_centroid = centroid - agent.pos
+        agent._swarm_pull = toward_centroid * SWARM_COHESION
+```
+
+**New tracking**:
+```python
+self._swarm_events: list[dict] = []   # when, where, how large
+self._max_swarm_size: int = 0
+```
+
+**Emergent behaviors to watch**:
+- Swarms collectively move toward high-Ψ zones faster than individuals
+- Swarms too large become vulnerable — single pathogen outbreak wipes whole group
+- Predators follow swarm signal trails → arms race dynamic at group level
+
+**Viz**: Swarm members connected by faint lines in 3D world. HUD shows "SWARM ACTIVE" when any swarm ≥ 8 members.
+
+---
+
+### Stage 18 — Symbiosis & Mutualism
+
+**What**: Two agents of different species_key can enter a mutualistic bond — each buffers the other's metabolic cost in exchange for proximity. Mimics cleaner fish / host relationships.
+
+**Mechanism**: New bond registry. When agent A (high `altruism`) is adjacent to agent B for ≥10 consecutive ticks, and they have different species_key, a symbiotic bond forms.
+
+```python
+@dataclass
+class SymbioticBond:
+    host_id:    int
+    partner_id: int
+    formed_t:   int
+    benefit:    float   # metabolic cost reduction fraction
+
+SYMBIOSIS_MIN_TICKS   = 10     # consecutive proximity before bond forms
+SYMBIOSIS_BENEFIT     = 0.20   # 20% metabolic cost reduction for each
+SYMBIOSIS_BREAK_DIST  = 3.0    # bond breaks if agents drift further apart
+```
+
+**Per-tick**:
+```python
+for bond in self._symbiotic_bonds:
+    host    = self._agent_by_id(bond.host_id)
+    partner = self._agent_by_id(bond.partner_id)
+    if host and partner:
+        dist = np.linalg.norm(host.pos - partner.pos)
+        if dist < SYMBIOSIS_BREAK_DIST:
+            host.energy    += host.genome.metabolic_cost    * SYMBIOSIS_BENEFIT
+            partner.energy += partner.genome.metabolic_cost * SYMBIOSIS_BENEFIT
+        else:
+            self._symbiotic_bonds.remove(bond)
+```
+
+**Genome interaction**: High-altruism + low-predator_bias species are most likely to form bonds. Creates selection pressure for specialist "partner" phenotypes.
+
+**Analytics**: Track bond count over time. Ratio of symbiotic pairs to total agents = "mutualism index."
+
+---
+
+### Stage 19 — Signal Evolution (Proto-Language)
+
+**What**: Instead of fixed food/danger signal valences, agents evolve arbitrary signal "vocabularies" — the meaning of a signal value is learned through association, not hardcoded.
+
+**Mechanism**: Each agent maintains a small signal-meaning table — a mapping from signal ranges to expected Ψ outcomes. Updated by Hebbian association: "signal X preceded high Ψ → reinforce X=food."
+
+```python
+SIGNAL_VOCAB_BINS = 8    # divide [-1, 1] into 8 bins
+
+@dataclass
+class SignalMemory:
+    associations: np.ndarray   # shape (8,) — expected Ψ per signal bin
+    
+    def update(self, signal_val: float, observed_psi: float, lr=0.1):
+        bin_idx = int((signal_val + 1.0) / 2.0 * SIGNAL_VOCAB_BINS)
+        bin_idx = np.clip(bin_idx, 0, SIGNAL_VOCAB_BINS - 1)
+        self.associations[bin_idx] += lr * (observed_psi - self.associations[bin_idx])
+    
+    def expected_psi(self, signal_val: float) -> float:
+        bin_idx = int((signal_val + 1.0) / 2.0 * SIGNAL_VOCAB_BINS)
+        return float(self.associations[np.clip(bin_idx, 0, SIGNAL_VOCAB_BINS - 1)])
+```
+
+**Movement scoring** uses learned associations instead of raw signal value:
+```python
+score += agent._signal_mem.expected_psi(sig[cand]) * genome.signal_sensitivity
+```
+
+**Emergent phenomenon**: Clades that cohabitate long enough develop shared signal conventions — a primitive shared language. Clades in isolation develop incompatible vocabularies. Observable as signal-interpretation divergence between clades.
+
+---
+
+### Stage 20 — Sexual Selection & Mate Choice
+
+**What**: Females (agents with `altruism > 0.5`) choose mates based on fitness display, not just proximity. Males (agents with `predator_bias > 0.5`) compete for display signals. Enables runaway selection (Fisherian dynamics).
+
+**Mechanism**:
+```python
+DISPLAY_COST      = 0.05    # energy burned broadcasting display signal
+DISPLAY_THRESHOLD = 0.7     # signal strength needed to attract choosy mates
+
+# Choosing agents prefer mates with high "display quality"
+def _find_mate_choosy(self, agent: Agent, candidates: list[Agent]) -> Agent | None:
+    if agent.genome.altruism < 0.5:
+        return self._find_mate(agent, candidates)   # non-choosy: use old logic
+    
+    scored = []
+    for c in candidates:
+        display = self._display_signal.get(c.id, 0.0)
+        compat  = 1.0 - abs(agent.genome.predator_bias - c.genome.predator_bias)
+        scored.append((c, display * compat))
+    
+    return max(scored, key=lambda x: x[1])[0] if scored else None
+```
+
+**New tracking**: `self._display_signal: dict[int, float]` — per-agent broadcast intensity, decays 0.9/tick.
+
+**Fisherian runaway**: If choosy agents systematically prefer high-display partners, the display gene inflates beyond what pure survival selection would support. This is a hallmark of sexual selection — measurable as display trait variance exceeding survival trait variance.
+
+---
+
+### Stage 21 — Cultural Transmission
+
+**What**: Agents can copy behaviors (genome subsets) from successful neighbors without reproducing. Mimics social learning — a form of inheritance that bypasses genetics.
+
+**Mechanism**: New per-tick phase — "observation." Each agent samples the genome of its highest-energy neighbor. With probability `genome.mutation_rate * 2`, copies one random gene from that neighbor's genome.
+
+```python
+CULTURAL_COPY_P   = 0.03    # per-tick probability of cultural transmission
+CULTURAL_GENES    = ["memory_weight", "signal_sensitivity", "move_bias"]
+
+def _cultural_transmission_phase(self):
+    snap = self._pos_snapshot()
+    for agent in self.agents:
+        if random.random() > CULTURAL_COPY_P:
+            continue
+        neighbors = self._neighbors_within(agent, 2.0, snap)
+        if not neighbors:
+            continue
+        model = max(neighbors, key=lambda a: a.energy)
+        gene  = random.choice(CULTURAL_GENES)
+        # copy gene value from high-fitness neighbor
+        new_genome = agent.genome._replace(**{gene: getattr(model.genome, gene)})
+        agent.genome = new_genome
+```
+
+**Key interaction**: Cultural transmission is much faster than genetic evolution. A beneficial behavior (e.g., high memory_weight) can spread through a population in 10 ticks via culture vs. 100 ticks via selection. Creates "cultural sweeps" visible in genome diversity heatmap.
+
+**Tracking**:
+```python
+self._cultural_events: list[dict] = []   # gene, direction, spread_rate
+```
+
+---
+
+### Stage 22 — Ecosystem Engineering at Macro Scale
+
+**What**: Niche construction (Stage 9) upgrades to true ecosystem engineering — agents with high build_rate can permanently alter the CA rule parameters in their territory, creating micro-biomes.
+
+**Mechanism**: When a voxel accumulates > `ENGINEER_THRESH` total Ψ from agent deposits over its lifetime, it becomes "engineered" — its local diffusion rate increases by `ENGINEER_DIFFUSION_BOOST`.
+
+```python
+ENGINEER_THRESH         = 5.0   # cumulative deposit to trigger engineering
+ENGINEER_DIFFUSION_BOOST = 0.08  # additive diffusion increase in zone
+
+# Track cumulative deposits per voxel
+self._deposit_accumulator = np.zeros(shape, dtype=np.float32)
+
+# During field step, use spatially varying alpha:
+effective_alpha = BASE_ALPHA + ENGINEER_DIFFUSION_BOOST * (
+    self._deposit_accumulator > ENGINEER_THRESH
+).astype(np.float32)
+```
+
+**Consequence**: Heavily engineered zones become self-sustaining high-Ψ micro-biomes. Clades that control them have lasting advantages. Other clades must invade or find un-engineered territory. Creates stable spatial structure — geography emerges from biology.
+
+**Viz**: Engineered voxels glow with a distinct gold border in 3D world. Overlay toggle shows "engineered fraction" as percentage.
+
+---
+
+### Stage 23 — Evolutionary Transitions (Multicellularity Analog)
+
+**What**: A group of ≥8 agents from the same clade, with mutual symbiotic bonds (Stage 18), can "fuse" into a super-agent — a composite entity with averaged genome and summed energy. Models the major evolutionary transition from unicellular to multicellular life.
+
+**Mechanism**:
+```python
+FUSION_MIN_SIZE     = 8
+FUSION_MIN_BONDS    = 6    # must have symbiotic bonds between members
+FUSION_ENERGY_LOSS  = 0.2  # 20% energy lost in transition
+
+@dataclass
+class SuperAgent:
+    component_ids: list[int]
+    pos:           np.ndarray    # centroid of components
+    energy:        float         # sum of component energies * (1 - LOSS)
+    genome:        Genome        # averaged genome across components
+    age:           int = 0
+    clade_id:      int = 0
+```
+
+**Behavior**: SuperAgents act as single agents in the simulation — one movement decision, one eat action (but scaled by component count), one death condition. When energy drops below threshold, they "dissolve" back into individual agents.
+
+**Analytics**: Track ratio of energy held by super-agents vs individuals. Rise = major transition in progress.
+
+---
+
+### Stage 24 — Developmental Biology (Growth Phases)
+
+**What**: Agents are no longer born as adults. They pass through juvenile → adult → senescent phases, with different genome expression at each phase. Mimics ontogeny.
+
+**Genome additions**:
+```python
+juvenile_eat_bonus:   float   # range [0.0, 0.5] — extra eat rate while young
+senescence_onset:     float   # range [0.5, 0.9] — fraction of max_age at which decline starts
+```
+
+**Phase logic**:
+```python
+def _get_phase(self, agent: Agent) -> str:
+    age_frac = agent.age / MAX_AGE
+    if age_frac < 0.15:   return "juvenile"
+    if age_frac < agent.genome.senescence_onset: return "adult"
+    return "senescent"
+
+def _phase_modifiers(self, agent: Agent) -> dict:
+    phase = self._get_phase(agent)
+    if phase == "juvenile":
+        return {"eat_rate": 1.0 + agent.genome.juvenile_eat_bonus, "move_bias": 0.5}
+    if phase == "senescent":
+        decline = (agent.age/MAX_AGE - agent.genome.senescence_onset) / (1.0 - agent.genome.senescence_onset)
+        return {"eat_rate": 1.0 - decline * 0.6, "metabolic_cost": 1.0 + decline * 0.4}
+    return {"eat_rate": 1.0, "move_bias": 1.0}
+```
+
+**Viz**: Agent color brightness indicates life phase — bright=juvenile, full=adult, dim=senescent.
+
+---
+
+### Stage 25 — Full Φ (Integrated Information Theory)
+
+**What**: Replace the Φ proxy metric (current: local departure from neighborhood mean) with a proper IIT-inspired computation on the agent network. High Φ = candidate for consciousness-like integration.
+
+**Mechanism**: Treat the co-located agent graph as a causal network. Measure how much the joint state of a group exceeds the product of its parts — the "phi" of information integration.
+
+```python
+def _compute_agent_phi(self, group: list[Agent]) -> float:
+    if len(group) < 2: return 0.0
+    
+    # State vector: [energy, pos_x, pos_y, pos_z] per agent
+    states = np.array([[a.energy, *a.pos] for a in group])
+    
+    # Whole system entropy
+    H_whole = _entropy(states.ravel())
+    
+    # Sum of part entropies (minimum information partition)
+    H_parts = sum(_entropy(states[i]) for i in range(len(group)))
+    
+    # Phi = reduction in entropy from integration
+    return max(0.0, H_parts - H_whole)
+
+def _entropy(x: np.ndarray) -> float:
+    counts, _ = np.histogram(x, bins=10, density=False)
+    probs = counts / counts.sum()
+    probs = probs[probs > 0]
+    return float(-np.sum(probs * np.log2(probs)))
+```
+
+**Significance**: Groups with sustained high Φ are logged as "integrated systems" — a scientific marker for proto-consciousness. This is the deepest scientific claim the simulation can make. Displayed prominently in analytics.
+
+---
+
+## 14. Audio Architecture
+
+Sound is a first-class system, not an afterthought. Every meaningful simulation event has a corresponding audio layer. The goal is a soundscape that conveys the state of the world without requiring the player to read the HUD.
+
+### 14.1 Audio Engine
+
+**Library choice**: `pygame.mixer` (simple) or `sounddevice` + `numpy` (procedural synthesis, no files needed).
+
+Recommended: **procedural synthesis** — no audio assets to ship, sounds are generated from simulation state in real time.
+
+```python
+class AudioEngine:
+    def __init__(self, sample_rate=44100):
+        self.sr      = sample_rate
+        self.channel = sounddevice.OutputStream(
+            samplerate=self.sr, channels=2,
+            callback=self._callback, dtype='float32'
+        )
+        self._layers: dict[str, AudioLayer] = {}
+    
+    def update(self, world: World):
+        # Update each layer's parameters from world state
+        self._layers["field_hum"].set_freq(
+            220 + world.engine.grid.psi.mean() * 440
+        )
+        self._layers["agent_density"].set_amp(
+            len(world.engine.agent_layer.agents) / 500.0
+        )
+        self._layers["pathogen"].set_amp(
+            getattr(world.engine, "pathogen_field", np.array([0])).mean() * 2.0
+        )
+```
+
+### 14.2 Audio Layers
+
+| Layer | Trigger | Sound | Notes |
+|-------|---------|-------|-------|
+| **Field hum** | Always on | Sine wave, freq ∝ mean Ψ | Base tone of world |
+| **Agent density** | Always on | Pink noise, amp ∝ pop | Biological busyness |
+| **Spring bloom** | t%100==25 | Rising arpeggio | Season event |
+| **Winter crisis** | t%100==75 | Low descending tone | Season event |
+| **Emergence spike** | Ω > 0.90 | Bright chord burst | Complexity peak |
+| **Extinction** | Clade dies | Diminishing minor chord | Loss event |
+| **Speciation** | New species | Ascending two-note call | Branching event |
+| **Predation** | Agent killed | Short percussive hit | Violence feedback |
+| **Swarm form** | ≥4 agents group | Phase-locked oscillation | Collective behavior |
+| **Rule switch** | CA rule changes | Dramatic filter sweep | Regime change |
+| **Tool use** | Player acts | Distinct click/tone per tool | Player feedback |
+| **Pathogen peak** | Load > 0.5 | Low drone, dissonant | Epidemic warning |
+
+### 14.3 Procedural Synthesis Primitives
+
+```python
+def sine_wave(freq, duration, sr, amp=0.3) -> np.ndarray:
+    t = np.linspace(0, duration, int(sr * duration))
+    return (amp * np.sin(2 * np.pi * freq * t)).astype(np.float32)
+
+def pink_noise(duration, sr, amp=0.1) -> np.ndarray:
+    white = np.random.randn(int(sr * duration))
+    # 1/f filtering via cumsum approximation
+    pink  = np.cumsum(white) / np.sqrt(np.arange(1, len(white)+1))
+    return (amp * pink / pink.std()).astype(np.float32)
+
+def chord(root_hz, intervals, duration, sr) -> np.ndarray:
+    freqs = [root_hz * 2**(i/12) for i in intervals]
+    return sum(sine_wave(f, duration, sr, amp=0.15) for f in freqs)
+
+# Major chord: intervals=[0, 4, 7]
+# Minor chord: intervals=[0, 3, 7]
+# Diminished:  intervals=[0, 3, 6]
+```
+
+### 14.4 Spatial Audio (3D renderer only)
+
+When using moderngl or Godot renderer: agent sounds are panned left/right and scaled by distance from camera. Predation sounds come from the correct 3D position. Uses HRTF (head-related transfer function) via `openal-soft` or Godot's built-in 3D audio.
+
+---
+
+## 15. Biome & World Generation System
+
+### 15.1 Biome Concept
+
+The 16³ (or 32³) grid is homogeneous now. A biome system divides it into zones with different CA rule parameters, creating environmental heterogeneity that drives geographic speciation.
+
+```python
+@dataclass
+class Biome:
+    name:          str
+    diffusion_rate: float   # local alpha override
+    leak_rate:      float   # local leak override
+    psi_ceiling:    float   # max Ψ the biome supports
+    spawn_bonus:    float   # modifier to initial Ψ seeding in this zone
+    color_hint:     str     # for viz (hex color tint)
+
+BIOMES = {
+    "deep_ocean":   Biome("Deep Ocean",  0.30, 0.001, 0.9, 1.5,  "#0a1628"),
+    "reef":         Biome("Reef",        0.12, 0.003, 1.0, 2.0,  "#1a6b8a"),
+    "savanna":      Biome("Savanna",     0.08, 0.005, 0.7, 1.0,  "#8a6b1a"),
+    "tundra":       Biome("Tundra",      0.04, 0.008, 0.4, 0.6,  "#4a6080"),
+    "volcanic":     Biome("Volcanic",    0.20, 0.010, 0.6, 0.3,  "#6b1a0a"),
+    "lush_forest":  Biome("Lush Forest", 0.15, 0.002, 1.0, 1.8,  "#1a6b2a"),
+}
+```
+
+### 15.2 World Generation Pipeline
+
+```python
+class WorldGenerator:
+    def __init__(self, seed: int, grid_size: int):
+        self.rng  = np.random.default_rng(seed)
+        self.size = grid_size
+    
+    def generate(self) -> tuple[np.ndarray, np.ndarray]:
+        # 1. Generate biome map using 3D Perlin noise
+        biome_map = self._perlin_biome_map()       # shape (S, S, S) int
+        
+        # 2. Generate initial Ψ field from biome spawn bonuses
+        psi = self._seed_psi(biome_map)
+        
+        # 3. Generate diffusion rate map (non-uniform)
+        alpha_map = self._biome_alpha_map(biome_map)
+        
+        return psi, alpha_map, biome_map
+    
+    def _perlin_biome_map(self) -> np.ndarray:
+        # Use octave noise to create continent-like zones
+        noise = self._octave_noise(octaves=4, persistence=0.5)
+        # Quantize into biome indices
+        thresholds = np.percentile(noise, [15, 35, 55, 70, 85])
+        return np.digitize(noise, thresholds)
+```
+
+### 15.3 Biome Effects on Agents
+
+Each voxel knows its biome. The biome modifies local conditions:
+
+```python
+def _get_biome_modifiers(self, pos, biome_map) -> dict:
+    biome_idx = biome_map[pos[2], pos[1], pos[0]]
+    biome = list(BIOMES.values())[biome_idx]
+    return {
+        "eat_modifier":    biome.psi_ceiling,
+        "season_dampening": 1.0 if biome.name != "tundra" else 0.5
+    }
+```
+
+**Geographic speciation**: Tundra biome agents evolve low metabolic cost + high immunity. Reef agents evolve high eat_rate + signal_sensitivity. After many generations, these populations become reproductively isolated → formal speciation.
+
+### 15.4 Dynamic Biome Drift
+
+Every 500 ticks, biome boundaries shift slightly (simulating continental drift / climate change):
+```python
+BIOME_DRIFT_RATE = 0.01   # fraction of boundary voxels reassigned per drift event
+```
+
+This forces populations to either adapt or migrate — a continuous source of selection pressure.
+
+---
+
+## 16. Camera System Design
+
+### 16.1 Camera Modes
+
+```python
+class CameraMode(Enum):
+    ORBIT       = "orbit"       # auto-rotate around world center
+    FREE        = "free"        # WASD + mouse look
+    FOLLOW      = "follow"      # track selected agent
+    OVERVIEW    = "overview"    # top-down orthographic
+    CLADE_FOCUS = "clade_focus" # center on largest clade's centroid
+```
+
+### 16.2 Camera State
+
+```python
+@dataclass
+class Camera:
+    mode:    CameraMode = CameraMode.ORBIT
+    pos:     np.ndarray = field(default_factory=lambda: np.array([24.0, 8.0, 24.0]))
+    target:  np.ndarray = field(default_factory=lambda: np.array([8.0, 8.0, 8.0]))
+    fov:     float = 60.0
+    near:    float = 0.1
+    far:     float = 200.0
+    
+    # Orbit state
+    azim:    float = 0.0
+    elev:    float = 22.0
+    radius:  float = 28.0
+    
+    # Follow state
+    follow_id: int | None = None
+    
+    def tick(self, world: World, dt: float):
+        if self.mode == CameraMode.ORBIT:
+            self.azim = (self.azim + 0.5 * dt) % 360
+            self._update_orbit()
+        elif self.mode == CameraMode.FOLLOW and self.follow_id:
+            agent = world.engine.agent_layer._agent_by_id(self.follow_id)
+            if agent:
+                self.target = agent.pos.copy()
+                self._update_orbit()
+        elif self.mode == CameraMode.CLADE_FOCUS:
+            self.target = self._largest_clade_centroid(world)
+            self._update_orbit()
+    
+    def _update_orbit(self):
+        r, az, el = self.radius, np.radians(self.azim), np.radians(self.elev)
+        self.pos = self.target + np.array([
+            r * np.cos(el) * np.sin(az),
+            r * np.sin(el),
+            r * np.cos(el) * np.cos(az),
+        ])
+```
+
+### 16.3 Keyboard Shortcuts
+
+| Key | Action |
+|-----|--------|
+| `O` | Switch to orbit mode |
+| `F` | Switch to free-look |
+| `T` | Track selected agent |
+| `V` | Top-down overview |
+| `C` | Center on dominant clade |
+| `+/-` | Zoom in/out |
+| `[/]` | Speed up/slow down rotation |
+| `Space` | Pause/resume simulation |
+| `Tab` | Cycle through side panels |
+| `1–9` | Select tool directly |
+| `Esc` | Deselect / cancel tool |
+| `S` | Quick save |
+| `L` | Load last save |
+
+---
+
+## 17. Achievement & Milestone System
+
+### 17.1 Achievement Registry
+
+Achievements are the game's longitudinal memory — they fire once per world lifetime and are tracked in the analytics DB.
+
+```python
+ACHIEVEMENTS = [
+    Achievement(
+        id="first_blood",
+        name="First Blood",
+        description="A predator kills its first prey",
+        condition=lambda w: w.engine.agent_layer._total_predation_kills >= 1,
+        tier="bronze",
+    ),
+    Achievement(
+        id="great_extinction",
+        name="The Great Extinction",
+        description="A clade with >20 members goes extinct in a single winter",
+        condition=lambda w: any(
+            e["type"] == "clade_extinction" and e["peak_pop"] >= 20
+            for e in w.engine.agent_layer._clade_events
+        ),
+        tier="silver",
+    ),
+    Achievement(
+        id="superorganism",
+        name="Emergence of the Many",
+        description="A super-agent forms for the first time",
+        condition=lambda w: len(w.engine.agent_layer._super_agents) > 0,
+        tier="gold",
+    ),
+    Achievement(
+        id="red_queen",
+        name="The Red Queen Runs",
+        description="Predator and prey traits co-evolve for 200 consecutive ticks",
+        condition=lambda w: w.engine.agent_layer._red_queen_streak >= 200,
+        tier="gold",
+    ),
+    Achievement(
+        id="cultural_revolution",
+        name="Cultural Revolution",
+        description="A behavior spreads via culture to >80% of the population in <20 ticks",
+        condition=lambda w: w.engine.agent_layer._max_cultural_spread_rate >= 0.8,
+        tier="platinum",
+    ),
+    Achievement(
+        id="eden",
+        name="Eden",
+        description="Sustain population >300 for 500 consecutive ticks",
+        condition=lambda w: w.engine.agent_layer._sustained_pop_streak >= 500,
+        tier="platinum",
+    ),
+    Achievement(
+        id="consciousness",
+        name="The Spark",
+        description="A group achieves integrated Φ > 3.0 for 10 consecutive ticks",
+        condition=lambda w: w.engine.agent_layer._phi_streak >= 10,
+        tier="legendary",
+    ),
+]
+```
+
+### 17.2 Milestone Timeline
+
+Milestones are not achievements — they are expected events in every run, displayed on the timeline as reference points:
+
+```
+t=0      ── World genesis
+t≈10     ── First reproduction
+t≈25     ── First predation event
+t≈50     ── First clade split
+t≈100    ── First spring bloom
+t≈150    ── First rule switch (homeostat intervenes)
+t≈200    ── Dominant clade established
+t≈500    ── First symbiotic bond (if Stage 18 active)
+t≈800    ── First speciation event (if Stage 12 active)
+t≈1000   ── Geological event (if Stage 16 active)
+t≈2000   ── Possible super-agent emergence (if Stage 23 active)
+```
+
+---
+
+## 18. Tutorial & Onboarding System
+
+### 18.1 Tutorial Philosophy
+
+The tutorial never pauses the simulation. It highlights UI elements and fires contextual tooltips as the world evolves. The player learns by observing, not by following scripted steps.
+
+### 18.2 Tutorial Sequence
+
+```python
+TUTORIAL_STEPS = [
+    TutorialStep(
+        id="intro",
+        trigger=lambda w: w.t == 0,
+        highlight="world_panel",
+        text=(
+            "This is Yunabi. Organisms evolve in a 3D energy field. "
+            "You cannot control them directly — only shape their world."
+        ),
+        auto_advance_t=10,
+    ),
+    TutorialStep(
+        id="first_eat",
+        trigger=lambda w: w.engine.agent_layer._total_energy_eaten > 0,
+        highlight="fitness_panel",
+        text="An organism just fed. Watch the fitness graph — it shows the health of the whole ecosystem.",
+    ),
+    TutorialStep(
+        id="first_tool",
+        trigger=lambda w: w.t >= 20,
+        highlight="tool_palette",
+        text="You have one tool: Ψ Inject. Click any voxel in the world to add energy there. Try it.",
+        wait_for_action="psi_inject",
+    ),
+    TutorialStep(
+        id="explain_genome",
+        trigger=lambda w: w.t >= 50,
+        highlight="genome_panel",
+        text=(
+            "Each bar is a gene. The dominant lineage's traits shift as evolution runs. "
+            "Tall bars = strong selection for that trait."
+        ),
+    ),
+    TutorialStep(
+        id="first_death",
+        trigger=lambda w: w.engine.agent_layer._total_deaths >= 5,
+        highlight="event_feed",
+        text="Organisms die. That's fine — death drives selection. Watch for extinction events in the feed.",
+    ),
+    TutorialStep(
+        id="season_intro",
+        trigger=lambda w: w.t >= 90,
+        highlight="hud_season",
+        text="A season cycle is completing. Spring brings abundance; winter tests endurance.",
+    ),
+    TutorialStep(
+        id="unlock_seed",
+        trigger=lambda w: "seed_agent" in w.player.unlocked_tools,
+        highlight="tool_palette",
+        text="You've unlocked Seed Agent. You can now introduce new organisms. Handle with care.",
+    ),
+]
+```
+
+### 18.3 Contextual Tooltip System
+
+Throughout gameplay (not just tutorial), hovering over any element shows a tooltip:
+
+```
+Hover agent   → shows: genome bars, clade, age, energy, bonded partners
+Hover voxel   → shows: Ψ value, biome, territory owner, engineered status
+Hover gene bar → shows: gene name, current dominant value, evolutionary trend
+Hover event   → shows: full event detail, which agents were involved
+```
+
+---
+
+## 19. World Editor
+
+### 19.1 Purpose
+
+The World Editor lets the player design a starting world before the simulation runs — biome layout, initial agent populations, genome presets. Think of it as the "setup" phase before the god-game begins.
+
+### 19.2 Editor Tools
+
+```python
+EDITOR_TOOLS = {
+    "paint_biome":  PaintBiomeTool(),       # paint biome zones on voxel grid
+    "paint_psi":    PaintPsiTool(),         # set initial Ψ values
+    "place_agents": PlaceAgentsTool(),      # place initial agents with genome sliders
+    "import_clade": ImportCladeTool(),      # load a saved clade from analytics DB
+    "set_rules":    SetRulesTool(),         # choose starting CA rule
+    "world_params": WorldParamsTool(),      # grid size, seed, season period
+}
+```
+
+### 19.3 Genome Preset Library
+
+```python
+GENOME_PRESETS = {
+    "herbivore": Genome(
+        sense_radius=2.0, move_bias=0.7, eat_rate=0.2, metabolic_cost=0.03,
+        reproduce_at=0.8, mutation_rate=0.05, altruism=0.1, predator_bias=0.1,
+        build_rate=0.0, memory_weight=0.5, signal_sensitivity=0.6, signal_emit_rate=0.3,
+    ),
+    "apex_predator": Genome(
+        sense_radius=3.5, move_bias=0.9, eat_rate=0.30, metabolic_cost=0.07,
+        reproduce_at=1.5, mutation_rate=0.08, altruism=0.0, predator_bias=0.90,
+        build_rate=0.0, memory_weight=0.3, signal_sensitivity=0.4, signal_emit_rate=0.5,
+    ),
+    "builder": Genome(
+        sense_radius=1.5, move_bias=0.3, eat_rate=0.15, metabolic_cost=0.04,
+        reproduce_at=1.0, mutation_rate=0.04, altruism=0.3, predator_bias=0.2,
+        build_rate=0.28, memory_weight=0.8, signal_sensitivity=0.5, signal_emit_rate=0.4,
+    ),
+    "altruist": Genome(
+        sense_radius=2.5, move_bias=0.5, eat_rate=0.18, metabolic_cost=0.03,
+        reproduce_at=0.7, mutation_rate=0.06, altruism=0.38, predator_bias=0.1,
+        build_rate=0.05, memory_weight=0.4, signal_sensitivity=0.7, signal_emit_rate=0.6,
+    ),
+}
+```
+
+### 19.4 Editor File Format
+
+```json
+{
+  "world_version": "2.0",
+  "grid_size": 32,
+  "seed": 42,
+  "biome_map": "base64_encoded_uint8_array",
+  "initial_psi": "base64_encoded_float32_array",
+  "initial_agents": [
+    {"preset": "herbivore", "count": 20, "zone": "lush_forest"},
+    {"preset": "apex_predator", "count": 3, "zone": "volcanic"}
+  ],
+  "rules": {"starting_rule": "DiffusionRule", "homeostat_enabled": true},
+  "season": {"period": 100, "amplitude": 0.35}
+}
+```
+
+---
+
+## 20. Modding & Extension API
+
+### 20.1 Mod Structure
+
+```
+mods/
+└── my_mod/
+    ├── mod.json          name, version, author, dependencies
+    ├── rules/
+    │   └── my_rule.py    subclass of CARule
+    ├── genes/
+    │   └── extra_genes.py    additional Genome fields + GENOME_SPEC entries
+    ├── tools/
+    │   └── my_tool.py    subclass of PlayerTool
+    ├── events/
+    │   └── my_events.py  custom event handlers
+    └── assets/
+        └── sounds/       .wav files for new sound events
+```
+
+### 20.2 Mod API Contracts
+
+**Custom CA Rule**:
+```python
+from phi import CARule
+import numpy as np
+
+class MyRule(CARule):
+    def step(self, psi: np.ndarray, t: int) -> np.ndarray:
+        # Must return array same shape as psi, values in [0, 1]
+        ...
+    
+    def __repr__(self) -> str:
+        return "MyRule"
+```
+
+**Custom Gene**:
+```python
+from agents import register_gene
+
+register_gene(
+    name="toxin_resistance",
+    min_val=0.0,
+    max_val=1.0,
+    default=0.1,
+    description="Resistance to environmental toxins",
+)
+# Gene automatically added to Genome NamedTuple and GENOME_SPEC
+# Mutates and crosses over automatically
+```
+
+**Custom Tool**:
+```python
+from game.tools import PlayerTool
+
+class ToxinDropTool(PlayerTool):
+    id          = "toxin_drop"
+    cost        = 30
+    cooldown    = 50
+    description = "Inject toxin field into a zone"
+    
+    def apply(self, engine, params: dict) -> None:
+        x, y, z = params["voxel"]
+        radius   = params.get("radius", 2)
+        engine.toxin_field[z-radius:z+radius,
+                           y-radius:y+radius,
+                           x-radius:x+radius] = 0.8
+```
+
+### 20.3 Mod Loading
+
+```python
+class ModLoader:
+    def __init__(self, mod_dir="mods/"):
+        self.mod_dir = mod_dir
+        self._loaded: list[str] = []
+    
+    def load_all(self):
+        for mod_name in os.listdir(self.mod_dir):
+            self._load_mod(mod_name)
+    
+    def _load_mod(self, name: str):
+        spec = importlib.util.spec_from_file_location(
+            name, f"{self.mod_dir}/{name}/__init__.py"
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        
+        if hasattr(mod, "register"):
+            mod.register()   # mod registers its genes, tools, rules
+        
+        self._loaded.append(name)
+```
+
+---
+
+## 21. Community & Sharing Features
+
+### 21.1 World Seed Sharing
+
+Every world has a seed string that encodes all world-gen parameters:
+```
+yunabi://seed/v2/0x4F2A1B93/32/DiffusionRule/herbivore:20/apex:3
+```
+
+Sharing this string lets others start the exact same world. Early evolution diverges due to agent randomness but biome layout is identical.
+
+### 21.2 Clade Export & Import
+
+A clade that has survived 500+ ticks can be exported as a `.clade` file:
+
+```json
+{
+  "clade_id": 7,
+  "founding_t": 42,
+  "last_seen_t": 891,
+  "peak_population": 47,
+  "dominant_genome": { "sense_radius": 2.3, "memory_weight": 0.71, ... },
+  "genome_variance": { "sense_radius": 0.12, "memory_weight": 0.08, ... },
+  "evolutionary_history": [ ... ],
+  "origin_world_seed": "0x4F2A1B93"
+}
+```
+
+This clade can be imported into a new world via the World Editor → `import_clade` tool, seeding it as the founding population.
+
+### 21.3 Replay System
+
+Every 50 ticks, the world state is snapshotted (lightweight — fields only, no agent detail). Replays reconstruct the simulation visually:
+
+```python
+class ReplayPlayer:
+    def __init__(self, snapshot_dir: str):
+        self.snapshots = sorted(glob.glob(f"{snapshot_dir}/t*.npz"))
+        self.current   = 0
+    
+    def frame(self) -> dict:
+        data = np.load(self.snapshots[self.current])
+        self.current += 1
+        return {"psi": data["psi"], "signal": data["signal"], "t": data["t"]}
+```
+
+Replay mode allows sharing "highlight reels" — a directory of snapshots that reconstructs a dramatic evolutionary moment.
+
+---
+
+## 22. Testing & Quality Architecture
+
+### 22.1 Test Categories
+
+```
+tests/
+├── unit/
+│   ├── test_genome.py         mutation, crossover, bounds clamping
+│   ├── test_kin.py            BFS relatedness computation
+│   ├── test_ca_rules.py       DiffusionRule, LifelikeRule conservation
+│   ├── test_emergence.py      Φ, Ω metric correctness
+│   └── test_serialization.py  save → load → exact state match
+├── integration/
+│   ├── test_engine_1000.py    1000-tick headless run, no crash
+│   ├── test_ecology.py        predator/prey balance after 500 ticks
+│   ├── test_kin_selection.py  kin altruism > stranger altruism after 300 ticks
+│   └── test_memory.py         avg memory slots > 0 after 100 ticks
+├── regression/
+│   ├── test_genome_count.py   Genome has expected number of fields
+│   └── test_signal_range.py   signal_field stays in [-1, 1]
+└── performance/
+    └── bench_tick.py          tick time at 16³, 32³ — assert within budget
+```
+
+### 22.2 Key Test Cases
+
+**Kin selection convergence**:
+```python
+def test_kin_altruism_dominates():
+    al = AgentLayer((16,16,16), n_initial=50, seed=42)
+    eng = Engine(...)
+    for _ in range(300): eng.step()
+    
+    kin_total = al._kin_energy_total
+    str_total = al._stranger_energy_total
+    kin_pct   = kin_total / max(kin_total + str_total, 1e-9)
+    
+    assert kin_pct > 0.5, f"Kin altruism should dominate after 300 ticks, got {kin_pct:.2f}"
+```
+
+**Field conservation**:
+```python
+def test_psi_bounded():
+    g = Grid((16,16,16))
+    rule = DiffusionRule()
+    for _ in range(1000):
+        g.psi = rule.step(g.psi, _)
+    assert g.psi.min() >= 0.0
+    assert g.psi.max() <= 1.0
+```
+
+**Serialization roundtrip**:
+```python
+def test_save_load_identity():
+    world = World(WorldConfig(seed=1))
+    for _ in range(100): world.tick()
+    
+    WorldSave.save(world, "/tmp/test_save")
+    world2 = WorldSave.load("/tmp/test_save")
+    
+    np.testing.assert_array_almost_equal(
+        world.engine.grid.psi,
+        world2.engine.grid.psi,
+        decimal=5,
+    )
+    assert len(world.engine.agent_layer.agents) == len(world2.engine.agent_layer.agents)
+```
+
+### 22.3 Continuous Integration
+
+```yaml
+# .github/workflows/ci.yml
+name: Yunabi CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r requirements.txt
+      - run: pytest tests/unit tests/regression -x -q
+      - run: pytest tests/integration --timeout=120
+      - run: python tests/performance/bench_tick.py
+  
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - run: pip install ruff mypy
+      - run: ruff check .
+      - run: mypy agents.py engine.py --ignore-missing-imports
+```
+
+---
+
+## 23. Configuration & Settings System
+
+### 23.1 Config File (`yunabi.toml`)
+
+```toml
+[world]
+grid_size    = 16       # 16, 32, or 64
+seed         = 0        # 0 = random
+n_initial    = 30
+max_agents   = 500
+
+[simulation]
+tick_rate    = 60       # target ticks per second
+season_period  = 100
+season_amplitude = 0.35
+homeostat_enabled = true
+omega_target_low  = 0.55
+omega_target_high = 0.85
+
+[stages]
+niche_construction = true   # Stage 9
+epidemic_dynamics  = true   # Stage 10
+territorial        = false  # Stage 11 (disabled until stable)
+speciation         = true   # Stage 12
+neural_evolution   = false  # Stage 15 (disabled — slow)
+
+[renderer]
+backend     = "matplotlib"  # "matplotlib" | "moderngl" | "web"
+frame_rate  = 10
+window_w    = 1920
+window_h    = 1080
+auto_rotate = true
+rotate_speed = 0.5          # degrees per frame
+
+[audio]
+enabled     = false
+master_vol  = 0.7
+field_hum   = true
+event_sounds = true
+
+[persistence]
+autosave_interval = 100     # ticks between autosaves
+snapshot_interval = 50      # ticks between replay snapshots
+analytics_db      = true
+db_write_interval = 10
+
+[player]
+starting_essence = 100.0
+essence_regen    = 0.5
+tutorial_enabled = true
+
+[debug]
+headless   = false
+profile    = false
+log_level  = "INFO"         # DEBUG | INFO | WARNING
+```
+
+### 23.2 Runtime Config Override
+
+All config values can be overridden at the command line:
+```bash
+python demo_all_layers.py --grid-size 32 --seed 42 --headless --stages.neural_evolution true
+```
+
+---
+
+## 24. Narrative & Lore Framework
+
+### 24.1 Narrator System
+
+The Narrator converts simulation events into readable English sentences. It is the bridge between the simulation and the player's sense of story.
+
+```python
+class Narrator:
+    def __init__(self, events: EventBus):
+        events.subscribe("clade_extinction",   self._on_extinction)
+        events.subscribe("speciation",         self._on_speciation)
+        events.subscribe("bloom",              self._on_bloom)
+        events.subscribe("arms_race",          self._on_arms_race)
+        events.subscribe("superorganism",      self._on_superorganism)
+        events.subscribe("cultural_sweep",     self._on_cultural_sweep)
+    
+    def _on_extinction(self, data: dict) -> str:
+        peak = data["peak_population"]
+        age  = data["age_ticks"]
+        return (
+            f"Lineage {data['clade_id']} has perished after {age} ticks. "
+            f"At their peak they numbered {peak}. "
+            f"{'The ecosystem lost its only herbivore lineage.' if data.get('was_only_herbivore') else ''}"
+        )
+    
+    def _on_arms_race(self, data: dict) -> str:
+        return (
+            f"An evolutionary arms race ignites — predators grow faster just as "
+            f"prey learn to flee. The Red Queen runs at t={data['t']}."
+        )
+    
+    def _on_superorganism(self, data: dict) -> str:
+        n = data["component_count"]
+        return (
+            f"A landmark moment: {n} organisms have fused into a single entity. "
+            f"A major evolutionary transition is underway."
+        )
+```
+
+### 24.2 The Yunabi Lexicon (In-world Terms)
+
+To give the simulation a distinct identity, simulation concepts map to in-world names displayed in the UI:
+
+| Simulation term | In-world name |
+|-----------------|--------------|
+| Ψ field | The Weave |
+| Voxel | Node |
+| Agent | Strand |
+| Clade | Lineage |
+| Predator | Consuming Strand |
+| Pathogen | Unraveling |
+| Bloom event | Radiance Surge |
+| Extinction | Silencing |
+| Speciation | Branching |
+| Super-agent | The Convergence |
+| Season cycle | The Breath |
+| Rule switch | The Shift |
+| Essence (player resource) | Influence |
+
+### 24.3 World Log (in-game history book)
+
+Every narrative event is written to a `world_log.txt` file:
+
+```
+[t=000] The Weave comes to life. 30 Strands emerge.
+[t=023] Lineage 1 splits — Lineage 4 breaks away.
+[t=025] First predation. A Consuming Strand claims its first harvest.
+[t=100] A Radiance Surge — The Weave glows at 94% saturation.
+[t=212] The Silencing of Lineage 3. They numbered 31 at their peak.
+[t=248] The Red Queen runs. Consuming Strands grow faster; prey flee.
+[t=411] A Branching occurs. Species 2 can no longer mate with Species 1.
+[t=891] The Convergence — 12 Strands become One.
+```
+
+This log can be exported and shared as the "story" of a world run.
+
+---
+
+## 25. Accessibility Design
+
+### 25.1 Visual Accessibility
+
+- **Colorblind modes**: All colormaps have colorblind-safe alternatives.
+  - Predator_bias: default RdYlGn → colorblind: viridis (blue–yellow)
+  - Ψ field: default plasma → colorblind: cividis
+  - Toggle via settings: `renderer.colorblind_mode = true`
+
+- **High contrast mode**: Dark background + bright agent outlines. All text ≥ 14px.
+
+- **Motion sensitivity**: Auto-rotation can be disabled. All animations can be paused independently of simulation.
+
+- **Font scaling**: UI text scales from 80% to 150% via slider in settings.
+
+### 25.2 Cognitive Accessibility
+
+- **Speed control**: Simulation tick rate from 1 tick/sec to unlimited. Default: 30/sec.
+- **Pause on event**: Option to auto-pause when an extinction/bloom occurs — gives player time to read what happened.
+- **Simplified HUD mode**: Hides genome panel and analytics; shows only population, season, and event feed.
+- **Glossary**: Every in-world term links to a one-paragraph explanation accessible via right-click.
+
+---
+
+## 26. Platform & Mobile Considerations
+
+### 26.1 Desktop (Primary Target)
+
+- **Windows 10/11**: Primary development platform. PyInstaller bundle, ~200MB.
+- **macOS 13+**: Secondary. Same Python stack, code-signed .app.
+- **Linux**: Tertiary. AppImage or pip install.
+
+### 26.2 Browser (Three.js path)
+
+- Python server runs locally; browser frontend connects to `localhost:8765`
+- No installation beyond Python + `pip install -r requirements.txt`
+- Works on any browser with WebGL 2.0 (all modern browsers)
+- Mobile browsers supported but touch controls need custom implementation
+
+### 26.3 Mobile (Long-term, Godot path only)
+
+Full mobile support is only viable via Godot 4, which compiles to Android/iOS. The simulation core must be ported to Rust or GDScript first. Mobile target would require:
+
+- Reduced grid (8³ or 16³ max on mobile hardware)
+- Touch-friendly tool palette (large hit targets)
+- Battery budget: cap at 30 ticks/sec on mobile
+- Cloud save sync via iCloud/Google Drive API
+
+---
+
+## 27. Complete Project File Structure (Target State)
+
+```
+yunabi/
+│
+├── simulation/                  ← Current codebase lives here
+│   ├── phi.py
+│   ├── grid.py
+│   ├── agents.py
+│   ├── engine.py
+│   ├── emergence.py
+│   ├── homeostat.py
+│   ├── viz.py
+│   └── demo_all_layers.py
+│
+├── game/                        ← New: game shell layer
+│   ├── world.py
+│   ├── player.py
+│   ├── events.py
+│   ├── tools.py
+│   ├── achievements.py
+│   ├── narrator.py
+│   │
+│   ├── ui/
+│   │   ├── hud.py
+│   │   ├── inspector.py
+│   │   ├── timeline.py
+│   │   ├── tooltip.py
+│   │   └── tutorial.py
+│   │
+│   ├── render/
+│   │   ├── renderer.py          ← Abstract interface
+│   │   ├── mpl_renderer.py      ← Current matplotlib (Phase 0)
+│   │   ├── gl_renderer.py       ← moderngl (Phase 2)
+│   │   ├── web_renderer.py      ← Three.js bridge (Phase 5)
+│   │   └── shaders/
+│   │       ├── psi_volume.vert
+│   │       ├── psi_volume.frag
+│   │       ├── agents.vert
+│   │       └── agents.frag
+│   │
+│   ├── audio/
+│   │   ├── audio_engine.py
+│   │   └── layers.py
+│   │
+│   ├── persistence/
+│   │   ├── save.py
+│   │   ├── snapshot.py
+│   │   ├── replay.py
+│   │   └── schema.py
+│   │
+│   └── analytics/
+│       ├── db.py
+│       ├── phylogeny.py
+│       ├── diversity.py
+│       ├── redqueen.py
+│       └── price_equation.py
+│
+├── world_editor/                ← New: pre-sim setup tool
+│   ├── editor.py
+│   ├── biome_painter.py
+│   └── genome_designer.py
+│
+├── mods/                        ← User mods live here
+│   └── example_mod/
+│       ├── mod.json
+│       └── __init__.py
+│
+├── web/                         ← Three.js frontend (Phase 5B)
+│   ├── index.html
+│   ├── src/
+│   │   ├── main.js
+│   │   ├── renderer.js
+│   │   ├── ws_client.js
+│   │   ├── tools.js
+│   │   └── ui.js
+│   └── package.json
+│
+├── tests/
+│   ├── unit/
+│   ├── integration/
+│   ├── regression/
+│   └── performance/
+│
+├── saves/                       ← Auto-created at runtime
+│   └── autosave/
+│
+├── snapshots/                   ← Auto-created at runtime
+│
+├── yunabi.toml                  ← Master config
+├── ARCHITECTURE.md              ← This file
+├── requirements.txt
+├── requirements-dev.txt
+└── pyproject.toml
+```
+
+---
+
+## 28. Error Handling & Crash Recovery
+
+### 28.1 Simulation Error Policy
+
+The simulation runs in a tight tick loop. Errors in agent logic must not crash the whole simulation — they should kill the offending agent and log the error.
+
+```python
+def _safe_agent_step(self, agent: Agent, psi, sig, season_factor) -> bool:
+    try:
+        self._single_agent_tick(agent, psi, sig, season_factor)
+        return True
+    except Exception as e:
+        log.error(f"Agent {agent.id} error at t={self.t}: {e}")
+        self.agents.remove(agent)   # kill bad agent
+        return False
+```
+
+### 28.2 Crash Recovery
+
+On unhandled exception in the main loop:
+1. Attempt emergency save to `saves/crash_recovery/t{tick}/`
+2. Write crash log with full traceback + world state summary
+3. On next launch, detect crash recovery save and offer to resume
+
+```python
+def _emergency_save(self, world: World, exc: Exception):
+    path = f"saves/crash_recovery/t{world.t}"
+    os.makedirs(path, exist_ok=True)
+    WorldSave.save(world, path)
+    with open(f"{path}/crash.log", "w") as f:
+        traceback.print_exc(file=f)
+        f.write(f"\nWorld t={world.t}, pop={len(world.engine.agent_layer.agents)}\n")
+```
+
+### 28.3 Field Integrity Checks
+
+Run every 100 ticks in debug mode:
+```python
+def _field_integrity_check(self, psi, sig, pathogen):
+    assert not np.any(np.isnan(psi)),      "NaN in Ψ field"
+    assert not np.any(np.isinf(psi)),      "Inf in Ψ field"
+    assert psi.min() >= -0.01,             "Ψ field below 0"
+    assert psi.max() <= 1.01,              "Ψ field above 1"
+    assert sig.min()  >= -1.01,            "Signal field below -1"
+    assert sig.max()  <= 1.01,             "Signal field above 1"
+```
+
+---
+
+## 29. Roadmap Summary & Priority Matrix
+
+### 29.1 Feature Priority Table
+
+| Feature | Impact | Effort | Priority | Phase |
+|---------|--------|--------|----------|-------|
+| Stage 9: Niche construction | High | Low | P0 | Now |
+| Stage 10: Epidemic dynamics | High | Medium | P0 | Now |
+| Performance: spatial hash | High | Low | P0 | Phase 1 |
+| Performance: convolve CA | High | Low | P0 | Phase 1 |
+| moderngl renderer | Very High | High | P1 | Phase 2 |
+| Player tools + HUD | Very High | High | P1 | Phase 2 |
+| Save/load | High | Medium | P1 | Phase 2 |
+| Stage 11: Territory | Medium | Medium | P1 | Phase 0 |
+| Stage 12: Speciation | High | Medium | P1 | Phase 0 |
+| Audio system | Medium | Medium | P2 | Phase 3 |
+| Biome system | High | High | P2 | Phase 3 |
+| Stage 15: Neural evolution | Very High | High | P2 | Phase 4 |
+| Stage 16: Macro events | High | Medium | P2 | Phase 4 |
+| Tutorial system | High | Medium | P2 | Phase 2 |
+| Achievement system | Medium | Low | P2 | Phase 3 |
+| World editor | Medium | Medium | P3 | Phase 3 |
+| Modding API | Medium | High | P3 | Phase 5 |
+| Replay system | Medium | Medium | P3 | Phase 3 |
+| Three.js web renderer | Very High | High | P3 | Phase 5 |
+| Community sharing | Low | Medium | P4 | Phase 5 |
+| Stage 17–25 (advanced) | High | Very High | P4 | Phase 4+ |
+| Multiplayer | Medium | Very High | P5 | Phase 6 |
+| Rust port | Very High | Very High | P5 | Phase 5+ |
+| Mobile (Godot) | High | Very High | P5 | Phase 6 |
+
+### 29.2 Critical Path to Playable Game
+
+```
+[NOW]
+  Stages 9–12 → Performance pass → moderngl renderer → Player tools → Save/load
+     ↓
+[3 MONTHS]
+  First playable prototype with: 32³ grid, 6 tools, 5 panels, save/load
+     ↓
+[6 MONTHS]
+  Stages 13–16 + Tutorial + Audio + Biome system + Achievement layer
+     ↓
+[12 MONTHS]
+  Web distribution (Three.js) + World editor + Mod API + Replay system
+     ↓
+[18+ MONTHS]
+  Stages 17–25 + Rust core + Godot integration + Steam/itch.io release
+```
+
+### 29.3 Minimum Viable Game (MVG) Definition
+
+The smallest feature set that constitutes a real game, not a research prototype:
+
+```
+MVG requirements:
+  ✓ Real-time 3D renderer (not matplotlib)
+  ✓ At least 3 player tools (inject, drain, seed)
+  ✓ HUD with population, season, phase
+  ✓ Save and load
+  ✓ Event narrative feed (text)
+  ✓ At least Stages 1–12 active
+  ✓ 32³ grid, stable at 20 ticks/sec
+  ✓ Session length: playable for 30+ minutes without crashing
+```
+
+Everything else is depth, not foundation.
+
+---
+
+*Architecture version 2.0 — generated 2026-04-23.*  
+*Previous version: 1.0 (Sections 1–12 only).*  
+*Next review: after Stage 12 implementation complete.*
+
+---
+
+---
+
+## 30. Development Log & Updated Priority Queue
+
+**Version**: 2.1  
+**Date**: 2026-04-24  
+**Status**: Stages 1–8 complete. Identity layer (naming + tracking + enhanced viz) now complete. Stage 9 next.
+
+---
+
+### 30.1 Completed Work — Session 2026-04-24
+
+Three systems were built and integrated this session. They collectively form the **Identity Layer** — the infrastructure that makes individual agents legible as characters, not just numbers.
+
+---
+
+#### 30.1.1 Agent Naming System (`agents.py`)
+
+Every agent now has a human-readable name generated at birth and preserved for life.
+
+**Name format**: `{clade_prefix}-{role}-{birth_index:02d}`  
+**Examples**: `Val-Hunter-04`, `Mir-Builder-01`, `Zeth-Kin-12`
+
+| Component | Source | Example |
+|-----------|--------|---------|
+| Clade prefix | `clade_id` mapped through 24-entry phoneme bank | `Val`, `Ori`, `Zeth` |
+| Role suffix | Dominant genome trait combination | `Hunter`, `Builder`, `Kin`, `Grazer`, `Sage`, `Scout`, `Rover` |
+| Birth index | Per-clade birth counter (resets per clade, not global) | `01`, `02`, `03` |
+
+**Role assignment logic**:
+
+| Role | Genome condition |
+|------|-----------------|
+| `Hunter` | `predator_bias > 0.70` |
+| `Builder` | `predator_bias < 0.30` and `build_rate > 0.025` |
+| `Kin` | `predator_bias < 0.30` and `altruism > 0.30` |
+| `Grazer` | `predator_bias < 0.30` (default herbivore) |
+| `Sage` | `memory_weight > 0.70` |
+| `Scout` | `signal_sensitivity > 0.60` |
+| `Rover` | All other cases |
+
+**New `Agent` fields**:
+```python
+name:            str = ""   # "Val-Hunter-04"
+offspring_count: int = 0    # total children produced (both reproduction modes)
+generation:      int = 0    # 0 = founder, increments per reproduction step
+```
+
+**New `AgentLayer` field**:
+```python
+_clade_birth_count: dict[int, int] = {}  # per-clade birth index counter
+```
+
+Names are assigned at: initial spawn, sexual reproduction, asexual reproduction, extinction rescue.  
+`offspring_count` increments on the parent(s) each time a child is born.  
+`generation` is `max(parent.generation) + 1` at birth.
+
+---
+
+#### 30.1.2 AgentTracker (`tracker.py` — new module)
+
+`AgentTracker` is a standalone observer updated every tick by the engine. It does not modify simulation state — read-only.
+
+**Key outputs**:
+
+| Method | Returns | Use |
+|--------|---------|-----|
+| `notable_agents()` | `list[NotableEntry]` — top-5 by energy | Viz live table |
+| `recent_milestones(n)` | `list[Milestone]` — last N milestones | Viz event feed |
+| `dynasty_clades()` | `dict[clade_id → max_gen]` | Viz annotations, clade legend |
+| `top_elders()` | Top-5 all-time by age | Analytics / future hall of fame panel |
+| `top_prolific()` | Top-5 all-time by offspring | Analytics |
+
+**Milestone events fired automatically**:
+
+| Trigger | Description |
+|---------|-------------|
+| `agent.age >= 50 / 100 / 150 / 200 / 300` | "survived N ticks" |
+| `agent.offspring_count >= 5 / 10 / 25 / 50` | "bred N offspring" |
+| `agent.generation == 3` | "dynasty founded — clade #X reached gen 3" |
+
+**Dynasty detection**: A clade is a dynasty when any living agent has `generation >= 3`. The founding moment is logged as a milestone and annotated on the clade chart. `dynasty_clades()` returns all clades at or above threshold.
+
+**`NotableEntry` fields**: `name`, `agent_id`, `age`, `energy`, `role`, `offspring`, `clade_id`, `generation`, `is_dynasty`
+
+**Integration**: `engine.tracker` is instantiated in `Engine.__init__`. Updated in `engine.step()` immediately after `agent_layer.step()`.
+
+---
+
+#### 30.1.3 Enhanced Visualization (`viz.py`)
+
+**Layout change**: Bottom row split — clade history now occupies `gs[2, 0:2]` (left half); new Notable Agents panel occupies `gs[2, 2:4]` (right half). Total panels: 7.
+
+**3D World — three visual improvements**:
+
+1. **Clade-based agent coloring**: Agents colored by `clade_id % 12` from a 12-color palette. Agents from the same lineage share a color. Previously colored by `predator_bias` gradient (replaced).
+
+2. **Energy-based dot sizing**: `s = energy * 110 + 28`. Range: 28px (nearly dead) → 138px (peak energy). Instant visual read of population health.
+
+3. **Trails + name labels for top-3 oldest agents**:
+   - 8-position trail per agent, drawn as line segments with alpha fade (older = more transparent)
+   - Name label rendered above agent dot (`* Val-Hunter-04` if dynasty founder)
+   - Updated every frame from `self._trails: dict[int, deque]`
+
+**Notable Agents panel** (`_draw_agent_table`):
+- Header row: `Name / Age / Nrg / Role / Offspring / Gen`
+- Dynasty-founder rows highlighted in gold
+- Role column uses short bracketed code: `[H]`, `[B]`, `[K]`, `[G]`, `[S]`, `[Sc]`, `[R]`
+- Bottom sub-section: last 4 milestone events with `t=N name: description` format
+
+**Clade history panel — dynasty annotations**:
+- Vertical dashed line at `t` when dynasty founded
+- `*` marker on x-axis at foundation tick
+- Title now shows `* N dynasties` count
+- Clade legend entries prefixed with `* ` for dynasty clades
+
+**Extended clade palette**: 8 → 12 colors to reduce clashes in diverse runs.
+
+---
+
+### 30.2 Updated System Inventory
+
+```
+simulation/
+├── phi.py          DiffusionRule, LifelikeRule, RuleChain
+├── grid.py         Grid — 16³ Ψ numpy array
+├── agents.py       Genome (12 genes), Agent (+ name/offspring_count/generation),
+│                   AgentLayer, naming helpers (_clade_prefix, _role_suffix,
+│                   _generate_agent_name)
+├── tracker.py      *** NEW *** AgentTracker, Milestone, NotableEntry
+├── engine.py       Tick orchestration + engine.tracker integration
+├── emergence.py    Φ proxy + Ω complexity metrics
+├── homeostat.py    Phase machine, rule switching
+├── viz.py          7-panel viz: 3D world (clade color + energy size + trails +
+│                   name labels) + fitness + events + pop/spp + genome diversity
+│                   + clade history (dynasty annotations) + notable agents table
+└── demo_all_layers.py   Entry point
+```
+
+---
+
+### 30.3 Immediate Next Steps — Visual & Identity Layer (continuation)
+
+These build directly on what was completed this session and should be done before moving to Stage 9.
+
+---
+
+#### 30.3.1 Named Events in EventLog
+
+**What**: When significant ecological events occur, include the names of the agents involved in the event description, not just statistics.
+
+**Current** (impersonal):
+```
+"agent bloom: pop 45→72 (+60%)"
+"trophic separation: pred/prey centroid dist 6.1 voxels at t=234"
+```
+
+**Target** (named):
+```
+"bloom led by Val-Hunter-04 (age 89, 12 offspring) — pop 45→72"
+"Val-Hunter-04 triggered trophic separation at t=234"
+```
+
+**Implementation**:
+- Pass `agent_layer.agents` into event-building code in `AgentLayer.step()`
+- Identify "most relevant" agent per event type (oldest predator for trophic events, most offspring for bloom events) and embed `agent.name` in the description string
+- No new data structures needed — pure string formatting change
+
+**Effort**: ~1 hour. **Impact**: High — makes the event stream read as a story, not a log.
+
+---
+
+#### 30.3.2 Biography Export (`biography.py` — new module)
+
+**What**: At the end of a run (or on demand), export a text file `biography.txt` that narrates the life of every notable agent in plain English, built from their milestone history.
+
+**Format**:
+```
+=== Val-Hunter-04 (clade #1, gen 2) ===
+Born at t=23. Lineage: Val-Hunter-01 → Val-Hunter-04.
+t=73: Survived 50 ticks.
+t=89: Bred 5 offspring — became a prolific parent.
+t=122: Dynasty founded — clade #1 reached generation 3.
+t=140: Survived 100 ticks.
+Peak energy: 0.91 at t=103. Peak age: 148 ticks.
+Role across life: Hunter (predator_bias=0.82, sense_radius=2.7).
+Died at t=148 of senescence (age death).
+---
+```
+
+**Module structure**:
+```python
+class BiographyWriter:
+    def __init__(self, tracker: AgentTracker, agent_layer: AgentLayer): ...
+    def write(self, path: str = "biography.txt") -> None: ...
+    def summary(self) -> str: ...   # one-paragraph world summary
+```
+
+**Connects to**: `tracker.milestones`, `tracker.top_elders()`, `tracker.top_prolific()`, `al._lineage`
+
+**Effort**: ~2 hours. **Impact**: Medium — enables the "World Log" described in Section 24.3 with real agent names.
+
+---
+
+#### 30.3.3 Genealogy Tree Panel (viz addition)
+
+**What**: A collapsible 8th panel showing the top clade's lineage tree — a graph where each node is an agent (identified by name) and edges are parent→child relationships.
+
+**Layout**: Added as an optional toggled panel replacing the genome diversity bars panel when enabled (genome diversity moves to an overlay on the population panel).
+
+**Rendering approach**: Pure matplotlib using `ax.annotate()` arrows and `ax.text()` nodes — no networkx dependency. Use a simple layered layout (generation on Y axis, birth order on X axis).
+
+```python
+def _draw_genealogy(self, ax, al, tracker):
+    ax.cla()
+    # Find top clade (most members)
+    top_clade = max(set(a.clade_id for a in al.agents),
+                    key=lambda c: sum(1 for a in al.agents if a.clade_id == c))
+    # Get all agents ever in this clade from _lineage
+    # Draw nodes per generation level, edges as arrows
+    # Dynasty founders get gold node color
+```
+
+**Node labels**: Short name (`Val-04`) to fit. Tooltip on hover (future interactive renderer).
+
+**Effort**: ~3 hours. **Impact**: High — makes lineage and dynasty structure directly visible.
+
+---
+
+#### 30.3.4 Milestone → EventLog Bridge
+
+**What**: Route `Milestone` events from `AgentTracker` back into the `EventLog` so they appear in the existing event stream panel with the appropriate color coding.
+
+```python
+# In engine.step(), after tracker.update():
+for ms in self.tracker.milestones:
+    if ms.t == self.t:   # new this tick
+        kind = "NEW" if "dynasty" in ms.description else "IRREDUCIBLE"
+        self.event_log.add(PrimeEvent(
+            t=ms.t, kind=kind,
+            description=f"{ms.name}: {ms.description}",
+            payload={"agent_id": ms.agent_id},
+        ))
+```
+
+**Effort**: ~30 minutes. **Impact**: High — milestones now appear alongside field events in the event stream and feed the AdaptiveAI's event pressure metrics.
+
+---
+
+### 30.4 Short-Term Simulation Depth (after visual layer complete)
+
+Priority order unchanged from Phase 0, but now with the identity layer in place these stages will produce richer output — named agents will appear in stage-specific events.
+
+#### Stage 9 — Niche Construction (activate `build_rate`)
+
+**Status**: `build_rate` gene is in the genome and mutates/crosses over correctly. The deposit logic exists in `agents.py` (`NICHE_BUILD_SURPLUS_FRAC`). **Needs**: the construction to actually create engineered voxels (tracked accumulator), plus the gold voxel highlight in viz.
+
+**New tracker hook**: When a `Builder`-role agent's clade first achieves a fully engineered voxel, log as milestone: `"Val-Builder-03: first engineered node at t=N"`.
+
+**Effort**: ~3 hours.
+
+---
+
+#### Stage 10 — Epidemic Dynamics
+
+**New gene**: `immunity: float` (range 0.0–1.0).  
+**New field**: `engine.pathogen_field` (same shape as `psi`).  
+**New tracker hook**: Milestone for agents that survive a peak pathogen tick (`agent.age` continues past a `pathogen_field.max() > 0.5` tick): `"Kas-Grazer-07: survived epidemic at t=N"`.
+
+**Viz**: Dark purple haze layer in 3D world (additive blend over signal halos). Epidemic curve in a new sidebar panel or overlaid on fitness panel.
+
+**Effort**: ~4 hours.
+
+---
+
+#### Performance Pass (before 32³)
+
+Before moving to a larger grid, three targeted optimizations are required:
+
+1. **Vectorize movement scoring** — batch numpy `fancy_index` over all candidates, eliminating the per-agent Python loop. Expected: 3–5x speedup on agent tick.
+2. **Spatial hash** — replace the per-tick `_snap` rebuild with an `O(A)` construction that persists between agent passes. Eliminates redundant dict builds.
+3. **scipy.ndimage.convolve** for Ψ field CA step. Replaces the Python loop in `DiffusionRule.apply()`.
+
+These are prerequisite to 32³. Without them, the grid expansion brings tick rate below interactive threshold.
+
+---
+
+### 30.5 Medium-Term Development Plan (next 1–3 months)
+
+```
+Month 1 — Identity layer completion + Stages 9–11
+  [x] Agent naming
+  [x] AgentTracker + milestones
+  [x] Enhanced viz (clade color, energy size, trails, name labels, notable panel)
+  [ ] Named events in EventLog
+  [ ] Biography export (biography.py)
+  [ ] Genealogy tree panel
+  [ ] Milestone → EventLog bridge
+  [ ] Stage 9: Niche construction
+  [ ] Stage 10: Epidemic dynamics
+  [ ] Stage 11: Territorial marking
+
+Month 2 — Performance + Stages 12–13 + first game shell
+  [ ] Performance pass (vectorize movement, spatial hash, convolve)
+  [ ] Stage 12: Formal speciation + reproductive isolation
+  [ ] Stage 13: Red Queen metrics + arms race detection
+  [ ] World class (game/world.py) wrapping Engine
+  [ ] PlayerState + 3 starter tools (inject, drain, seed)
+  [ ] moderngl window (replace matplotlib for interactive play)
+
+Month 3 — Game shell completion
+  [ ] Full tool palette (8 tools)
+  [ ] HUD overlay (pyimgui): t, pop, spp, season, phase
+  [ ] Agent inspector (click agent → genome radar chart + biography)
+  [ ] Save / load (JSON + npz)
+  [ ] Unlock progression system
+  [ ] Tutorial (first 3 steps)
+  [ ] 32³ grid as default
+```
+
+---
+
+### 30.6 Updated Priority Matrix
+
+| Feature | Impact | Effort | Priority | Status |
+|---------|--------|--------|----------|--------|
+| **Agent naming** | High | Low | P0 | **DONE** |
+| **AgentTracker + milestones** | High | Low | P0 | **DONE** |
+| **Enhanced viz (7 panels)** | High | Medium | P0 | **DONE** |
+| Named events in EventLog | High | Low | P0 | Next |
+| Milestone → EventLog bridge | High | Low | P0 | Next |
+| Biography export | Medium | Low | P0 | Next |
+| Genealogy tree panel | Medium | Medium | P1 | Soon |
+| Stage 9: Niche construction | High | Low | P0 | Soon |
+| Stage 10: Epidemic dynamics | High | Medium | P0 | Soon |
+| Performance: spatial hash | High | Low | P0 | Phase 1 |
+| Performance: convolve CA | High | Low | P0 | Phase 1 |
+| Stage 11: Territory | Medium | Medium | P1 | Phase 0 |
+| Stage 12: Speciation | High | Medium | P1 | Phase 0 |
+| Stage 13: Red Queen | High | Medium | P1 | Phase 0 |
+| moderngl renderer | Very High | High | P1 | Phase 2 |
+| Player tools + HUD | Very High | High | P1 | Phase 2 |
+| Agent inspector (click) | High | Medium | P1 | Phase 2 |
+| Save/load | High | Medium | P1 | Phase 2 |
+| Audio system | Medium | Medium | P2 | Phase 3 |
+| Biome system | High | High | P2 | Phase 3 |
+| Stage 15: Neural evolution | Very High | High | P2 | Phase 4 |
+| Stage 16: Macro events | High | Medium | P2 | Phase 4 |
+| Tutorial + achievements | High | Medium | P2 | Phase 2–3 |
+| World editor | Medium | Medium | P3 | Phase 3 |
+| Three.js web renderer | Very High | High | P3 | Phase 5 |
+| Modding API | Medium | High | P3 | Phase 5 |
+| Stages 17–25 (advanced) | High | Very High | P4 | Phase 4+ |
+| Rust core | Very High | Very High | P5 | Phase 5+ |
+| Multiplayer | Medium | Very High | P5 | Phase 6 |
+
+---
+
+### 30.7 Updated Critical Path
+
+```
+[NOW — Identity layer complete]
+  Named events + Biography + Genealogy panel + Milestone bridge
+     ↓
+[+2 weeks — Stages 9–10]
+  Niche construction + Epidemic dynamics + Performance pass
+     ↓
+[+1 month — Stages 11–13]
+  Territory + Speciation + Red Queen
+     ↓
+[+2 months — First game shell]
+  moderngl + 3 tools + HUD + Agent inspector + Save/load + 32³ grid
+     ↓
+[+3 months — Playable game (MVG)]
+  8 tools + Tutorial + Unlocks + Audio + 30+ min stable session
+     ↓
+[+6 months — Simulation depth]
+  Stages 14–16 + Biome system + World editor + Analytics DB
+     ↓
+[+12 months — Distribution]
+  Three.js web renderer + Mod API + Replay + Community features
+     ↓
+[18+ months — Final form]
+  Stages 17–25 + Rust core + Godot + Steam/itch.io
+```
+
+---
+
+### 30.8 Design Decisions Resolved This Session
+
+| # | Question | Decision |
+|---|----------|----------|
+| Agent identity | How should individual agents be distinguishable? | Name = clade prefix + role suffix + birth index. Permanent, generated at birth. |
+| Dynasty threshold | When is a lineage a dynasty? | `generation >= 3` — three verifiable reproductive steps. Chosen as lowest meaningful depth. |
+| Top-N for notable table | How many agents in the live table? | 5 — fits the panel without scrolling at current font size. |
+| Trail agent selection | Which agents get trails? | Top-3 by current age — the longest survivors are most interesting to track. |
+| Clade coloring source | Which field drives agent dot color? | `clade_id % 12` palette — unchanged per agent lifetime, allows lineage tracking visually. Replaced predator_bias gradient (which conflated role and identity). |
+| Energy size encoding | Is agent size informative? | Yes — `energy * 110 + 28`. Low-energy agents visually shrink as they die; high-energy agents stand out. |
+
+---
+
+*Architecture version 2.1 — updated 2026-04-24.*  
+*Changes in 2.1: Added Section 30 — Identity layer documentation + updated priority queue.*  
+*Next review: after named events, biography export, and Stage 9 complete.*
+
+---
+
+---
+
+## 31. LLM Narrative Integration
+
+The template-based Narrator (Section 24) produces grammatically correct but structurally repetitive prose. An LLM integration layer replaces or augments templates with contextually generated text — the same ecological event is described differently depending on the history of the agents involved.
+
+### 31.1 What the LLM Knows
+
+Before calling the LLM, the integration layer assembles a compact context packet from live simulation state:
+
+```python
+@dataclass
+class NarrativeContext:
+    t:              int
+    event_kind:     str          # "extinction", "dynasty_founded", "arms_race", etc.
+    agent_name:     str | None   # e.g. "Val-Hunter-04"
+    agent_age:      int | None
+    agent_offspring: int | None
+    clade_name:     str          # e.g. "the Val lineage"
+    clade_gen:      int          # dynasty generation reached
+    pop:            int          # current total population
+    season:         str          # "spring" | "summer" | "autumn" | "winter"
+    phase:          str          # homeostat phase
+    recent_events:  list[str]    # last 3 event descriptions (for continuity)
+    milestones_hit: list[str]    # this agent's milestone history
+```
+
+### 31.2 Integration Points
+
+| Trigger | Template fallback | LLM call |
+|---------|------------------|----------|
+| Dynasty founded | "dynasty founded — clade #N reached gen G" | "Val-Hunter-04, the third generation of the Val lineage, has established a dynasty." |
+| Clade extinction | "agent extinction at t=N" | Contextual elegiac sentence referencing the clade's peak, longest-lived member, and season |
+| Arms race | "arms race phase at t=N" | Describes the specific predator/prey names locked in the race |
+| Survived 200 ticks | "Mir-Sage-02: survived 200 ticks" | Short character beat — what makes this agent notable beyond its age |
+| End-of-run summary | — | 3-paragraph world history using all milestone data |
+
+### 31.3 API Design
+
+```python
+class LLMNarrator:
+    def __init__(self, api_key: str, model: str = "claude-haiku-4-5"):
+        self._client   = anthropic.Anthropic(api_key=api_key)
+        self._model    = model
+        self._cache:   dict[str, str] = {}    # context_hash → generated text
+        self._enabled: bool = True
+
+    def narrate(self, ctx: NarrativeContext) -> str:
+        if not self._enabled:
+            return self._fallback(ctx)
+
+        key = self._hash(ctx)
+        if key in self._cache:
+            return self._cache[key]
+
+        prompt = self._build_prompt(ctx)
+        try:
+            msg = self._client.messages.create(
+                model=self._model,
+                max_tokens=120,
+                messages=[{"role": "user", "content": prompt}],
+            )
+            text = msg.content[0].text.strip()
+        except Exception:
+            text = self._fallback(ctx)
+
+        self._cache[key] = text
+        return text
+
+    def _build_prompt(self, ctx: NarrativeContext) -> str:
+        return (
+            f"You are narrating a living ecosystem simulation called Yunabi. "
+            f"Write one sentence (max 25 words) describing this event:\n"
+            f"Event: {ctx.event_kind}\n"
+            f"Agent: {ctx.agent_name}, age {ctx.agent_age}, {ctx.agent_offspring} offspring\n"
+            f"Season: {ctx.season}, phase: {ctx.phase}\n"
+            f"Recent events: {'; '.join(ctx.recent_events[-2:])}\n"
+            f"Write in present tense. Be specific, not generic."
+        )
+```
+
+### 31.4 Dynasty Naming
+
+When a clade first reaches dynasty status, the LLM generates a proper house name:
+
+```python
+def name_dynasty(self, clade_id: int, founder_name: str, dominant_role: str,
+                 peak_pop: int, founding_t: int) -> str:
+    prompt = (
+        f"A lineage in Yunabi has become a dynasty. "
+        f"Their founder was {founder_name}, role: {dominant_role}, "
+        f"peak population {peak_pop}, founded at tick {founding_t}. "
+        f"Give them a two-word house name (format: 'House of X'). "
+        f"X should be evocative of their role and history. One line only."
+    )
+    # Returns e.g. "House of the Crimson Hunt" or "House of Echoing Roots"
+```
+
+Dynasty names are stored in `tracker._dynasty_names: dict[int, str]` and displayed in the clade legend and notable agents panel.
+
+### 31.5 Offline / Headless Fallback
+
+When no API key is set, or during headless batch runs, `LLMNarrator` falls back silently to the template-based strings from `Section 24`. The simulation never blocks on LLM latency — calls are fired asynchronously and results patched into the event log when they arrive (up to 2 ticks later).
+
+### 31.6 Cost & Latency Budget
+
+- Using `claude-haiku-4-5`: ~$0.001 per narration call, ~200ms latency
+- Fired for ~5 events per 100 ticks in a typical run
+- Total cost for a 1000-tick run: ~$0.05
+- Async dispatch means zero tick-time impact
+
+---
+
+## 32. Fitness Landscape Visualization
+
+The genome diversity bars (Panel 6) show per-gene variance but not the shape of the space the population is exploring. A fitness landscape panel shows the population as a point cloud in a 2D projection of genome space — the "map" of where evolution is moving.
+
+### 32.1 Dimensionality Reduction
+
+Project the 12-dimensional genome space to 2D using **PCA** (fast, deterministic) for live viz and **UMAP** (optional, offline) for publication-quality plots:
+
+```python
+from sklearn.decomposition import PCA
+
+def _project_genomes(agents: list[Agent]) -> np.ndarray:
+    if len(agents) < 3:
+        return np.zeros((len(agents), 2))
+    keys = list(GENOME_SPEC.keys())
+    lo   = np.array([GENOME_SPEC[k][0] for k in keys])
+    hi   = np.array([GENOME_SPEC[k][1] for k in keys])
+    mat  = np.array([[getattr(a.genome, k) for k in keys] for a in agents])
+    norm = (mat - lo) / (hi - lo + 1e-9)   # normalize to [0,1]
+    pca  = PCA(n_components=2)
+    return pca.fit_transform(norm)
+```
+
+### 32.2 Panel Design
+
+A new panel (`ax_landscape`) shows:
+
+- **Each agent** as a dot at its 2D genome-space position, colored by clade
+- **Clade centroids** as larger solid circles with clade name label
+- **Historical centroid trail** — last 20-tick path of each clade centroid, showing direction of evolution
+- **Density contours** — KDE contour lines showing where most of the population clusters
+- **Fitness coloring** — agent dot size proportional to energy (same as 3D world panel)
+
+```python
+def _draw_landscape(self, ax, al, t):
+    ax.cla()
+    _style_ax(ax, title=f"Genome Landscape (PCA)  t={t}")
+    if len(al.agents) < 3:
+        return
+
+    coords = _project_genomes(al.agents)
+    colors = [_CLADE_PALETTE[a.clade_id % len(_CLADE_PALETTE)] for a in al.agents]
+    sizes  = [np.clip(a.energy * 80 + 15, 15, 95) for a in al.agents]
+
+    ax.scatter(coords[:, 0], coords[:, 1], c=colors, s=sizes, alpha=0.75,
+               edgecolors="none")
+
+    # Clade centroids
+    by_clade: dict[int, list[int]] = {}
+    for i, a in enumerate(al.agents):
+        by_clade.setdefault(a.clade_id, []).append(i)
+    for clade_id, idxs in by_clade.items():
+        cx = coords[idxs, 0].mean()
+        cy = coords[idxs, 1].mean()
+        col = _CLADE_PALETTE[clade_id % len(_CLADE_PALETTE)]
+        ax.scatter(cx, cy, c=col, s=120, marker="D", edgecolors="white", lw=0.5)
+        ax.text(cx, cy + 0.03, f"clade #{clade_id}", color=col, fontsize=5.0,
+                ha="center")
+```
+
+### 32.3 Evolutionary Attractor Detection
+
+When a clade centroid stops moving significantly (< 0.02 units/tick for 30 ticks), it is classified as being in an **attractor basin** — a local fitness optimum. These are marked with a ring and logged as an `IRREDUCIBLE` event:
+
+```
+"clade #3 reached fitness attractor at genome region (PC1=0.42, PC2=-0.11)"
+```
+
+Tracking attractors across runs (Section 40) reveals which regions of genome space are universally stable vs. run-specific.
+
+### 32.4 Per-Gene Selection Pressure Overlay
+
+A secondary view (toggled) replaces the dot cloud with a **gene contribution map** — how much each gene contributes to the first two principal components:
+
+```python
+# PCA loadings show which genes drive each axis
+loadings = pca.components_   # shape (2, 12)
+for i, gene in enumerate(GENOME_SPEC.keys()):
+    ax.annotate("", xy=(loadings[0, i]*0.8, loadings[1, i]*0.8),
+                xytext=(0, 0), arrowprops=dict(arrowstyle="->", color="#4466aa"))
+    ax.text(loadings[0, i]*0.85, loadings[1, i]*0.85, gene[:6], fontsize=4.5)
+```
+
+This shows the player which genes are driving divergence — e.g., "predator_bias and memory_weight separate the two main clusters."
+
+---
+
+## 33. Headless Batch Experiment Runner
+
+The simulation currently runs interactively. A batch mode enables controlled parameter sweeps, reproducibility experiments, and comparative analysis — the foundation of treating Yunabi as a scientific instrument, not just a game.
+
+### 33.1 Experiment Definition
+
+```python
+@dataclass
+class Experiment:
+    name:       str
+    base_config: dict                    # baseline world config
+    sweep:      dict[str, list]          # param → list of values to test
+    n_seeds:    int = 5                  # runs per parameter combination
+    ticks:      int = 500                # ticks per run
+    metrics:    list[str] = field(default_factory=lambda: [
+        "final_pop", "total_births", "species_count",
+        "dynasty_count", "max_age_reached", "total_extinctions",
+    ])
+
+# Example: sweep mutation_rate vs altruism ceiling
+exp = Experiment(
+    name="mutation_altruism_tradeoff",
+    base_config={"grid_size": 16, "n_initial": 30},
+    sweep={
+        "mutation_rate_max": [0.05, 0.10, 0.15],
+        "altruism_max":      [0.25, 0.50],
+    },
+    n_seeds=10,
+    ticks=500,
+)
+```
+
+### 33.2 Runner Architecture
+
+```python
+class BatchRunner:
+    def __init__(self, experiment: Experiment, workers: int = 4):
+        self.exp     = experiment
+        self.workers = workers
+
+    def run(self) -> pd.DataFrame:
+        configs = self._expand_configs()   # cartesian product of sweep values × seeds
+        with ProcessPoolExecutor(max_workers=self.workers) as pool:
+            results = list(pool.map(self._run_single, configs))
+        return pd.DataFrame(results)
+
+    def _run_single(self, cfg: dict) -> dict:
+        grid = Grid((cfg["grid_size"],) * 3)
+        al   = AgentLayer(grid.shape, n_initial=cfg["n_initial"], seed=cfg["seed"])
+        eng  = Engine(grid=grid, agent_layer=al)
+
+        for _ in range(self.exp.ticks):
+            eng.step()
+
+        return {
+            "seed":              cfg["seed"],
+            **{k: v for k, v in cfg.items() if k != "seed"},
+            "final_pop":         len(al.agents),
+            "total_births":      al.total_births,
+            "total_deaths":      al.total_deaths,
+            "species_count":     al._species_count,
+            "dynasty_count":     len(eng.tracker.dynasty_clades()),
+            "max_age_reached":   al.max_age_reached,
+            "max_population":    al.max_population,
+        }
+```
+
+### 33.3 Output & Analysis
+
+Results export to:
+- `results/{experiment_name}.csv` — full per-run data
+- `results/{experiment_name}_summary.json` — mean ± std per parameter combination
+
+Auto-generated plots (matplotlib, no interactive viz needed):
+- **Heatmap**: parameter A × parameter B → mean metric (e.g., `mutation_rate` × `altruism` → `dynasty_count`)
+- **Box plot**: distribution of final_pop per seed, per parameter value
+- **Survival curve**: population at each tick, averaged over seeds, per config
+
+```bash
+python -m yunabi.batch \
+    --experiment experiments/mutation_altruism.json \
+    --workers 8 \
+    --output results/
+```
+
+### 33.4 Regression Baseline
+
+A standard experiment (`experiments/baseline.json`) runs the default config 20 times and computes expected metric ranges. CI runs this automatically and flags regressions if any metric falls outside the expected range — a simulation-level sanity check that code changes don't silently alter evolutionary dynamics.
+
+---
+
+## 34. Agent Social Graph
+
+Genealogy (Section 30.3.3) shows the parent-child tree. The social graph captures a different structure: **who interacts with whom at runtime** — altruism donations, predation events, co-location patterns. This reveals emergent communities that are invisible in the genealogy tree.
+
+### 34.1 Interaction Ledger
+
+A lightweight ledger in `AgentLayer` accumulates per-tick interactions:
+
+```python
+# New fields in AgentLayer
+self._interaction_ledger: dict[tuple[int, int], InteractionRecord] = {}
+
+@dataclass
+class InteractionRecord:
+    altruism_given:   float = 0.0   # energy donated from A to B
+    altruism_received: float = 0.0  # (reverse direction)
+    predation_events: int   = 0     # A killed/attacked B
+    coop_ticks:       int   = 0     # ticks both were in same voxel
+```
+
+Updated during `_apply_altruism` and `_apply_predation` each tick. Capped to the last 200 ticks (sliding window) to show current relationships, not historical ones.
+
+### 34.2 Social Graph Construction
+
+```python
+def build_social_graph(al: AgentLayer) -> dict:
+    nodes = [
+        {"id": a.id, "name": a.name, "clade": a.clade_id, "role": _role_suffix(a.genome)}
+        for a in al.agents
+    ]
+    edges = []
+    for (id_a, id_b), rec in al._interaction_ledger.items():
+        weight = rec.altruism_given + rec.coop_ticks * 0.1
+        if weight > 0.5:
+            edges.append({
+                "source": id_a, "target": id_b,
+                "weight": weight,
+                "type": "cooperative" if rec.predation_events == 0 else "predatory",
+            })
+    return {"nodes": nodes, "edges": edges}
+```
+
+### 34.3 Community Detection
+
+Using the Louvain algorithm (or a simple greedy approach) on the interaction graph to detect emergent communities — clusters of agents that interact primarily with each other:
+
+```python
+def _detect_communities(graph: dict) -> dict[int, int]:
+    """Return {agent_id → community_id} using greedy modularity."""
+    # Simple: use clade-weighted connected components on cooperative edges only
+```
+
+When a community contains agents from ≥2 different clades cooperating (high altruism weight), it is flagged as a **cross-clade alliance** and logged as an `IRREDUCIBLE` event:
+
+```
+"cross-clade alliance: Val-Kin-02 and Mir-Builder-05 have cooperated for 80 ticks"
+```
+
+### 34.4 Visualization Panel
+
+Rendered as a force-directed graph using manual spring-layout (no networkx dependency):
+
+```python
+def _draw_social_graph(self, ax, al):
+    graph = build_social_graph(al)
+    # Iterative spring layout (50 iterations, fast enough per frame)
+    positions = _spring_layout(graph, iterations=50)
+
+    for edge in graph["edges"]:
+        ax.plot(..., color="#00ff88" if edge["type"] == "cooperative" else "#ff3344",
+                alpha=edge["weight"] / 5.0, lw=0.8)
+
+    for node in graph["nodes"]:
+        col = _CLADE_PALETTE[node["clade"] % len(_CLADE_PALETTE)]
+        ax.scatter(*positions[node["id"]], c=col, s=40, zorder=5)
+        ax.text(*positions[node["id"]], node["name"][:6], fontsize=4.5, color=col)
+```
+
+---
+
+## 35. Weather Micro-Events
+
+The current environmental variation is: seasonal cycles (100-tick sine wave) and macro-geological events (Stage 16, 300–800 tick periods). There is no mid-range environmental stochasticity — random short-duration perturbations at the sub-season scale that create selection pressure without destroying the world.
+
+### 35.1 Event Catalogue
+
+| Event | Duration | Effect | Probability/tick |
+|-------|----------|--------|-----------------|
+| **Eddy** | 3–8 ticks | Circulates Ψ within a 3×3 zone — flattens gradients locally | 0.008 |
+| **Drought** | 15–30 ticks | Ψ ceiling in a 4×4 zone capped at 0.5; agents starve faster | 0.004 |
+| **Thermal Bloom** | 5–12 ticks | Injects Ψ=0.9 into a 2×2 zone; food spike in one place | 0.006 |
+| **Signal Storm** | 8–15 ticks | Chemical signal field multiplied by -0.5 (inverts danger/food signals) | 0.003 |
+| **Density Wave** | 10–20 ticks | Gravity-like pull on agents toward world center; disrupts spatial structure | 0.002 |
+| **Cold Snap** | 20–40 ticks | Season factor × 0.6 locally; stacks with winter trough | 0.002 |
+
+### 35.2 WeatherSystem Module
+
+```python
+@dataclass
+class WeatherEvent:
+    kind:     str
+    t_start:  int
+    duration: int
+    zone:     tuple[slice, slice, slice]   # 3D grid subregion
+    params:   dict
+
+class WeatherSystem:
+    def __init__(self, shape, rng):
+        self.shape    = shape
+        self.rng      = rng
+        self._active: list[WeatherEvent] = []
+
+    def tick(self, t: int, psi: np.ndarray, sig: np.ndarray,
+             season_factor: float) -> tuple[np.ndarray, np.ndarray, list[dict]]:
+        events_fired = []
+
+        # Spawn new events probabilistically
+        for kind, prob, builder in _WEATHER_REGISTRY:
+            if self.rng.random() < prob:
+                ev = builder(t, self.shape, self.rng)
+                self._active.append(ev)
+                events_fired.append({"kind": "UNEXPECTED",
+                                     "description": f"weather: {kind} began at t={t}"})
+
+        # Apply active events and expire finished ones
+        still_active = []
+        for ev in self._active:
+            if t < ev.t_start + ev.duration:
+                psi, sig = self._apply(ev, t, psi, sig)
+                still_active.append(ev)
+        self._active = still_active
+
+        return psi, sig, events_fired
+```
+
+### 35.3 Integration
+
+`WeatherSystem` is instantiated in `Engine.__init__` alongside `signal_field`. Called in `engine.step()` after the CA step, before the agent layer tick — so agents respond to weather-modified field state.
+
+### 35.4 Viz Layer
+
+Active weather events are shown in the 3D world as a translucent zone overlay:
+- **Drought**: brown tint over the affected voxels
+- **Thermal bloom**: bright yellow burst
+- **Signal storm**: pulsing red haze over the zone
+- **Cold snap**: blue-white overlay
+
+The event duration is shown as a countdown in the world panel title: `weather: drought (12t remaining)`.
+
+---
+
+## 36. Cross-Run Lineage Continuity
+
+Section 21.2 describes `.clade` file export. This section develops the full concept: a lineage that evolves across multiple world runs, carrying its evolutionary history forward.
+
+### 36.1 The Continuity Concept
+
+A run ends. The player exports the dominant clade as a `.clade` file. In the next run, they import it as the founding population. The clade carries:
+- Its evolved genome distribution (mean ± variance per gene)
+- Its name, dynasty history, milestone log
+- Its generation count — gen 4 in run 1 becomes gen 4 in run 2 (not reset to 0)
+- Its `clade_id` from the original run (preserved as `origin_clade_id`)
+
+Over multiple runs, a player can "evolve" a lineage through increasingly hostile worlds — tracking a dynasty across geological time.
+
+### 36.2 Lineage File Format (v2)
+
+```json
+{
+  "lineage_version": "2.0",
+  "clade_id":        7,
+  "dynasty_name":    "House of the Crimson Hunt",
+  "origin_run_seed": "0x4F2A1B93",
+  "founding_t":      42,
+  "total_ticks_survived": 891,
+  "runs_survived":   3,
+  "peak_generation": 8,
+  "peak_population": 47,
+  "dominant_genome": {
+    "sense_radius": 2.3, "move_bias": 0.72, "predator_bias": 0.81, "..."
+  },
+  "genome_variance": {
+    "sense_radius": 0.12, "move_bias": 0.08, "predator_bias": 0.05, "..."
+  },
+  "milestone_history": [
+    {"t": 89, "description": "dynasty founded"},
+    {"t": 234, "description": "survived 200 ticks"},
+    "..."
+  ],
+  "role_distribution": {
+    "Hunter": 0.72, "Scout": 0.18, "Rover": 0.10
+  }
+}
+```
+
+### 36.3 Import Mechanics
+
+When imported, `n_import` agents are spawned with genomes sampled from the lineage's distribution (mean ± variance), preserving evolved traits while allowing continued mutation:
+
+```python
+def import_lineage(lineage: dict, al: AgentLayer, n: int = 10) -> None:
+    mean_genome = lineage["dominant_genome"]
+    var_genome  = lineage["genome_variance"]
+    for _ in range(n):
+        sampled = {
+            k: float(np.clip(
+                al.rng.normal(mean_genome[k], var_genome[k]),
+                *GENOME_SPEC[k]
+            ))
+            for k in GENOME_SPEC
+        }
+        genome = Genome(**sampled)
+        agent  = Agent(pos=al.rng.integers(0, al.shape),
+                       genome=genome, energy=INITIAL_ENERGY)
+        agent.generation = lineage["peak_generation"]   # continue from where left off
+        agent.clade_id   = al._next_clade_id()
+        al._clade_biases[agent.clade_id] = genome.predator_bias
+        al._clade_birth_count[agent.clade_id] = 0
+        agent.name = _generate_agent_name(genome, agent.clade_id, 1)
+        al.agents.append(agent)
+```
+
+### 36.4 World Tree (Cross-Run Phylogeny)
+
+A `world_tree.json` file (in the user's save directory) accumulates lineage relationships across runs:
+
+```
+Run #1 (seed 0x4F) ── House of Crimson Hunt ──► Run #2 (seed 0x8A)
+                                                     └── House of Crimson Hunt (gen 4→9)
+                                                             └──► Run #3
+```
+
+This is the deepest form of player investment: a lineage that evolves across geological ages, carrying its name and history forward.
+
+---
+
+## 37. Challenge Scenarios & Structured Gameplay Modes
+
+The base game is open-ended (no win/fail state). Challenge scenarios add structured objectives for players who want directed goals, competition, or repeatability.
+
+### 37.1 Scenario Architecture
+
+```python
+@dataclass
+class Scenario:
+    id:          str
+    name:        str
+    description: str
+    world_setup: WorldConfig           # fixed seed, initial conditions
+    objectives:  list[Objective]       # ordered list of goals
+    time_limit:  int | None = None     # tick limit; None = unlimited
+    difficulty:  str = "normal"        # "easy" | "normal" | "hard" | "brutal"
+
+@dataclass
+class Objective:
+    id:          str
+    description: str
+    condition:   Callable[[World], bool]
+    reward:      str                   # unlock, essence, or narrative beat
+    is_required: bool = True           # False = bonus objective
+```
+
+### 37.2 Built-in Scenarios
+
+**"The First Winter"** (Tutorial scenario)
+```python
+Scenario(
+    id="first_winter",
+    name="The First Winter",
+    description="Keep at least one lineage alive through three seasonal troughs.",
+    world_setup=WorldConfig(seed=42, grid_size=16, n_initial=20),
+    objectives=[
+        Objective("survive_winter_1", "Survive the first winter trough (t=75)",
+                  lambda w: w.t > 75 and len(w.engine.agent_layer.agents) > 0),
+        Objective("survive_winter_2", "Survive the second winter trough (t=175)",
+                  lambda w: w.t > 175 and len(w.engine.agent_layer.agents) > 0),
+        Objective("dynasty",          "Establish a dynasty (clade reaches gen 3)",
+                  lambda w: len(w.engine.tracker.dynasty_clades()) > 0,
+                  is_required=False),
+    ],
+)
+```
+
+**"The Red Queen"** (Intermediate)
+```python
+Scenario(
+    id="red_queen",
+    name="The Red Queen Runs",
+    description=(
+        "Maintain a stable predator-prey arms race for 200 consecutive ticks. "
+        "Both sides must stay above 10 members."
+    ),
+    objectives=[
+        Objective("arms_race_200", "Sustain arms race for 200 consecutive ticks",
+                  lambda w: w.engine.agent_layer._red_queen_streak >= 200),
+    ],
+    time_limit=800,
+)
+```
+
+**"The Seven Roles"** (Expert)
+```python
+Scenario(
+    id="seven_roles",
+    name="Seven Kinds",
+    description=(
+        "Have at least one living agent of every role "
+        "(Hunter, Builder, Kin, Grazer, Sage, Scout, Rover) simultaneously."
+    ),
+    objectives=[
+        Objective("all_roles", "All seven roles alive at once",
+                  lambda w: _all_roles_present(w.engine.agent_layer.agents)),
+    ],
+    time_limit=1000,
+)
+```
+
+**"Extinction Architect"** (Challenge)
+```python
+Scenario(
+    id="extinction_architect",
+    name="Extinction Architect",
+    description="Trigger 5 clade extinctions while maintaining total population > 50.",
+    difficulty="hard",
+    objectives=[
+        Objective("five_extinctions", "5 clade extinctions",
+                  lambda w: w._extinction_count >= 5),
+        Objective("pop_floor", "Population never below 50",
+                  lambda w: min(w._pop_history[-200:] or [0]) >= 50,
+                  is_required=False),   # bonus
+    ],
+)
+```
+
+**"Deep Time"** (Endurance)
+```python
+Scenario(
+    id="deep_time",
+    name="Deep Time",
+    description="Sustain any lineage to generation 10 — ten verifiable reproductive steps.",
+    objectives=[
+        Objective("gen_10", "Any agent reaches generation 10",
+                  lambda w: any(a.generation >= 10
+                                for a in w.engine.agent_layer.agents)),
+    ],
+)
+```
+
+### 37.3 Scenario Score System
+
+Each scenario produces a score based on: time to complete primary objective, bonus objectives completed, and difficulty multiplier. Scores are stored in the analytics DB and displayable as a personal leaderboard across runs.
+
+```python
+def score_scenario(scenario: Scenario, world: World) -> int:
+    time_bonus     = max(0, scenario.time_limit - world.t) if scenario.time_limit else 0
+    bonus_count    = sum(1 for obj in scenario.objectives
+                         if not obj.is_required and obj.condition(world))
+    diff_mult      = {"easy": 0.5, "normal": 1.0, "hard": 1.5, "brutal": 2.5}
+    base           = 1000 + time_bonus * 2 + bonus_count * 250
+    return int(base * diff_mult[scenario.difficulty])
+```
+
+---
+
+## 38. Developer Observability & Debug Tools
+
+The simulation is complex enough that debugging requires specialized introspection tools beyond print statements and standard tests. These are developer-facing only — not visible in the shipped game.
+
+### 38.1 Per-Gene Selection Pressure Panel
+
+For each genome gene, compute the correlation between gene value and reproductive success over the last 50 ticks. Positive correlation = selection pressure pushing the gene up. Negative = pressure pushing it down.
+
+```python
+def _selection_pressure(al: AgentLayer, window: int = 50) -> dict[str, float]:
+    """
+    Pressure = correlation(gene_value, offspring_count)
+    across all living agents over the observation window.
+    Positive = gene is being selected for. Negative = selected against.
+    """
+    if len(al.agents) < 5:
+        return {k: 0.0 for k in GENOME_SPEC}
+
+    keys = list(GENOME_SPEC.keys())
+    gene_vals   = np.array([[getattr(a.genome, k) for k in keys] for a in al.agents])
+    offspring   = np.array([a.offspring_count for a in al.agents], dtype=float)
+
+    pressures = {}
+    for i, k in enumerate(keys):
+        if offspring.std() < 1e-9 or gene_vals[:, i].std() < 1e-9:
+            pressures[k] = 0.0
+        else:
+            pressures[k] = float(np.corrcoef(gene_vals[:, i], offspring)[0, 1])
+    return pressures
+```
+
+Rendered as a horizontal bar chart alongside the genome diversity bars: green = positive pressure, red = negative, grey = neutral.
+
+### 38.2 Agent Autopsy
+
+When an agent dies, the system can generate a brief explanation of why:
+
+```python
+@dataclass
+class AgentAutopsy:
+    agent_id:     int
+    name:         str
+    death_cause:  str   # "starvation" | "predation" | "senescence" | "entropy_stress"
+    final_energy: float
+    age_at_death: int
+    dominant_stress: str   # what killed the energy: metabolic_cost vs entropy_stress
+    last_position: tuple[int, int, int]
+    offspring_left: int    # living children at time of death
+    notes:         str     # e.g. "died in winter trough; last 3 agents in clade"
+
+def _build_autopsy(agent: Agent, cause: str, psi: np.ndarray,
+                   al: AgentLayer) -> AgentAutopsy:
+    ...
+```
+
+Autopsies for named agents are stored in `tracker._autopsies` and included in `biography.txt` output. The debug panel shows the last 5 autopsies in a scrollable text block.
+
+### 38.3 Real-Time Field Inspector
+
+A debug overlay mode (toggled with `D` key) that shows:
+- Cursor hovering a voxel: display `Ψ=0.81, sig=+0.14, agents=2, biome=reef`
+- Click a voxel: pin the inspector — updates every frame with that voxel's state
+- Shows the voxel's contribution to the current emergence detection metrics
+
+### 38.4 Tick Profiler
+
+When `debug.profile = true` in config, each tick records a breakdown of where time was spent:
+
+```
+Tick 234 (total: 18.4ms):
+  CA step:           0.3ms  (1.6%)
+  Agent movement:    8.1ms  (44.0%)
+  Kin BFS:           4.2ms  (22.8%)
+  Predation:         1.1ms  (6.0%)
+  Signal decay:      0.2ms  (1.1%)
+  Emergence detect:  2.8ms  (15.2%)
+  Viz frame:        55.0ms  (not counted — async)
+```
+
+Displayed as a stacked bar chart in a debug panel. Automatically flags operations that exceed their budget.
+
+### 38.5 Genome Drift Heatmap
+
+Track how much each gene's mean has moved from its starting value over the last 200 ticks. Visualized as a 12×T heatmap (genes × time), color = deviation from initial mean. Shows which genes are currently under strongest directional selection.
+
+---
+
+## 39. Player Agent Tagging System
+
+The player observes hundreds of agents per run but cannot currently mark specific ones for special attention. A tagging system bridges observation and intention — the player can annotate the simulation without changing it.
+
+### 39.1 Tag Types
+
+```python
+TAG_TYPES = {
+    "watch":    {"color": "#ffdd55", "icon": "[W]", "description": "Track this agent"},
+    "protect":  {"color": "#44ff88", "icon": "[P]", "description": "Avoid using tools near this agent"},
+    "test":     {"color": "#ff88aa", "icon": "[T]", "description": "Experiment subject"},
+    "notable":  {"color": "#aaaaff", "icon": "[N]", "description": "Personally interesting"},
+}
+```
+
+### 39.2 Tag Storage
+
+```python
+@dataclass
+class AgentTag:
+    agent_id: int
+    name:     str          # agent's name at time of tagging
+    tag_type: str
+    note:     str = ""     # optional player note (e.g. "this one survived the storm")
+    t_tagged: int = 0
+
+class TagSystem:
+    def __init__(self):
+        self._tags: dict[int, AgentTag] = {}    # agent_id → tag
+
+    def tag(self, agent_id: int, name: str, tag_type: str, t: int, note: str = ""):
+        self._tags[agent_id] = AgentTag(agent_id, name, tag_type, note, t)
+
+    def untag(self, agent_id: int):
+        self._tags.pop(agent_id, None)
+
+    def get(self, agent_id: int) -> AgentTag | None:
+        return self._tags.get(agent_id)
+
+    def all_tagged(self) -> list[AgentTag]:
+        return list(self._tags.values())
+```
+
+### 39.3 Viz Integration
+
+Tagged agents receive special treatment in all viz panels:
+
+- **3D world**: an extra ring drawn around the agent dot (color matches tag type)
+- **Notable agents panel**: tagged agents appear regardless of energy rank (they don't have to be top-5)
+- **Clade history**: when a tagged agent's clade is shown in the legend, the tag icon appears next to the clade name
+- **Biography export**: tagged agents always get a full biography entry, even if they are not top elders or prolific parents
+
+### 39.4 Input (Renderer-Dependent)
+
+In the **moderngl** renderer: right-click an agent in the 3D view → context menu with tag options.  
+In the **matplotlib** renderer: `engine.tag_system.tag(agent_id, ...)` called from the REPL during headless development.  
+In the **Three.js** renderer: hover agent → click tag icon in agent tooltip.
+
+### 39.5 Tag Persistence
+
+Tags are saved with the world save file (`tags.json`). When an agent dies, its tag is transferred to its highest-offspring child (if any) — the player's "watch" continues through the lineage.
+
+```python
+def _handle_death(self, dead_agent: Agent, al: AgentLayer):
+    tag = self._tags.get(dead_agent.id)
+    if tag is None:
+        return
+    # Transfer to most successful child
+    children = [a for a in al.agents if dead_agent.id in a.parent_ids]
+    if children:
+        heir = max(children, key=lambda a: a.offspring_count)
+        self._tags[heir.id] = AgentTag(
+            heir.id, heir.name, tag.tag_type,
+            note=f"inherited from {dead_agent.name} (died age {dead_agent.age})",
+            t_tagged=al._t,
+        )
+    del self._tags[dead_agent.id]
+```
+
+---
+
+## 40. Multi-Session Meta-Analytics Dashboard
+
+Each run produces data, but the real patterns emerge across dozens or hundreds of runs. The meta-analytics dashboard aggregates this data into a cross-run view: which configurations produce dynasties, which seeds produce stable ecosystems, what evolutionary trajectories repeat.
+
+### 40.1 Analytics DB Schema Extension
+
+Add two tables to the existing SQLite schema (Section 7.3):
+
+```sql
+CREATE TABLE runs (
+    run_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    seed            TEXT,
+    grid_size       INTEGER,
+    t_end           INTEGER,
+    final_pop       INTEGER,
+    total_births    INTEGER,
+    total_deaths    INTEGER,
+    max_species     INTEGER,
+    dynasty_count   INTEGER,
+    max_generation  INTEGER,
+    max_age_reached INTEGER,
+    completed_at    TEXT    -- ISO timestamp
+);
+
+CREATE TABLE run_milestones (
+    run_id      INTEGER REFERENCES runs(run_id),
+    t           INTEGER,
+    agent_name  TEXT,
+    description TEXT
+);
+```
+
+Every run writes a `runs` row on completion and bulk-inserts its milestone log into `run_milestones`.
+
+### 40.2 Cross-Run Queries
+
+```python
+class MetaAnalytics:
+    def __init__(self, db_path: str = "analytics.db"):
+        self.conn = sqlite3.connect(db_path)
+
+    def dynasty_rate(self) -> float:
+        """Fraction of runs that produced at least one dynasty."""
+        row = self.conn.execute(
+            "SELECT AVG(dynasty_count > 0) FROM runs"
+        ).fetchone()
+        return float(row[0] or 0.0)
+
+    def attractor_genomes(self) -> pd.DataFrame:
+        """Dominant genomes at run-end, clustered to find universal attractors."""
+        ...
+
+    def survival_distribution(self) -> list[int]:
+        """Distribution of run lengths (t_end) — are most runs short or long?"""
+        return [r[0] for r in self.conn.execute("SELECT t_end FROM runs")]
+
+    def role_frequency(self) -> dict[str, float]:
+        """How often each role appears in top-elders across all runs."""
+        ...
+```
+
+### 40.3 Dashboard Views
+
+A standalone viewer (`python -m yunabi.metadash`) opens a matplotlib window with:
+
+| Panel | Shows |
+|-------|-------|
+| **Run survival histogram** | Distribution of run lengths; most common end-tick |
+| **Dynasty rate over time** | Has dynasty formation rate changed as you've played more? (learning curve) |
+| **Role frequency bar** | Which roles most often appear in notable agents across all runs |
+| **Genome attractor scatter** | PCA of all run-end dominant genomes — universal attractors vs. one-off configurations |
+| **Milestone timeline** | When in a run do milestones typically occur? (First dynasty: median t=87) |
+| **Seed comparison** | Compare two specific seeds side-by-side across all metrics |
+
+### 40.4 World Fingerprint
+
+Each completed run produces a short "fingerprint" — a compact summary that uniquely characterizes its evolutionary history:
+
+```python
+def world_fingerprint(run_id: int) -> str:
+    """
+    Returns a human-readable 2-line summary like:
+      "Slow-burn dynasty run. Mir lineage dominated after t=120.
+       Peak: 4 species, 3 dynasties, 187 max age. Ended by winter crash."
+    """
+```
+
+Fingerprints are stored alongside run data and shown in the session selection screen — letting the player recall what made a past run interesting without replaying it.
+
+### 40.5 Evolutionary Repeatability Score
+
+Measures how consistent the simulation is across seeds with the same configuration — a scientific quality metric:
+
+```python
+def repeatability_score(config_hash: str) -> float:
+    """
+    For all runs with the same config, compute the coefficient of variation
+    across key metrics. Low score = highly repeatable (deterministic dynamics).
+    High score = chaotic (sensitive to initial conditions).
+    """
+    runs = self.conn.execute(
+        "SELECT final_pop, dynasty_count, max_generation FROM runs "
+        "WHERE config_hash = ?", (config_hash,)
+    ).fetchall()
+    if len(runs) < 3:
+        return float("nan")
+    arr = np.array(runs, dtype=float)
+    return float(arr.std(axis=0).mean() / (arr.mean(axis=0).mean() + 1e-9))
+```
+
+High repeatability (score < 0.2) means the simulation behaves like a deterministic process. Low repeatability (score > 0.8) means initial conditions dominate — interesting scientifically but harder to balance as a game.
+
+---
+
+*Architecture version 2.4 — updated 2026-04-24.*  
+*Changes in 2.2: Added Sections 31–40 — LLM narrative, fitness landscape, batch runner, social graph, weather events, cross-run lineage, challenge scenarios, dev observability, agent tagging, meta-analytics.*  
+*Changes in 2.3: Added Section 41 — gap analysis and code-quality fixes implemented.*  
+*Changes in 2.4: Added Section 42 — ecology events, weather system, dark-data viz implemented.*  
+*Next review: after Sections 31–33 are implemented (highest leverage).*
+
+---
+
+## 41. Gap Analysis & Code-Quality Fixes (2026-04-24)
+
+This section documents all structural gaps discovered during a deep codebase audit, the fixes applied, and the remaining items still open.
+
+### 41.1 Fixes Implemented
+
+#### 41.1.1 Role Threshold Constants (`agents.py`)
+
+**Problem**: `_role_suffix()` and the now-removed `_role()` in tracker.py both used magic numbers (`0.70`, `0.30`, `0.025`, `0.60`) with no named definitions.
+
+**Fix**: Added named constants block before `_CLADE_SYLLABLES`:
+```python
+ROLE_PREDATOR_HIGH = 0.70
+ROLE_PREDATOR_LOW  = 0.30
+ROLE_BUILD_MIN     = 0.025
+ROLE_ALTRUISM_MIN  = 0.30
+ROLE_MEMORY_HIGH   = 0.70
+ROLE_SIGNAL_HIGH   = 0.60
+```
+`_role_suffix()` now references these. Any future threshold tuning has a single source of truth.
+
+#### 41.1.2 Genome Utility Functions (`agents.py`)
+
+**Problem**: Normalized genome vector computation was inlined in `_compute_species()` and would need to be duplicated in any future genome-distance consumer (PCA projection, social graph, genealogy clustering).
+
+**Fix**: Added two public utility functions:
+```python
+def genome_vector(genome: Genome) -> np.ndarray   # normalized 12D vector in [0,1]^12
+def genome_distance(g1: Genome, g2: Genome) -> float  # Euclidean in normalized space
+```
+`_compute_species()` can now be refactored to call `genome_vector()` (not done yet — left as a follow-up to avoid behavior change).
+
+#### 41.1.3 Cached `agent.role` Field (`agents.py`)
+
+**Problem**: `_role_suffix(a.genome)` was called once per tracker update tick for every agent, recomputing the same value from the genome on every tick even though genomes are immutable during an agent's life.
+
+**Fix**: Added `role: str = ""` field to the `Agent` dataclass. Set at every birth site:
+- `_spawn_initial`: `agent.role = _role_suffix(genome)`
+- reproduction block: `child.role = _role_suffix(child_genome)`
+- extinction rescue: `agent.role = _role_suffix(child)`
+
+`tracker._refresh_live_notable()` still calls `_role_suffix(a.genome)` for safety (genome could be replaced in future stages). The cached field is available to any consumer that wants O(1) role lookup.
+
+#### 41.1.4 Circular Import Eliminated (`tracker.py`)
+
+**Problem**: `tracker.py` contained a full copy of `_role_suffix` logic (14 lines) with a comment "avoids circular import". This was defensive but incorrect — `agents.py` never imports `tracker.py`, so there is no circular dependency.
+
+**Fix**: Removed the duplicate `_role()` function. Added `from agents import _role_suffix` at the top of `tracker.py`. The duplicate code is gone; a single implementation exists in `agents.py`.
+
+#### 41.1.5 Fitness Breakdown in Viz (`engine.py`, `viz.py`)
+
+**Problem**: `FitnessScore` has 8 named components but viz only ever plotted the scalar `.value`. The novelty/structure/chaos breakdown was invisible.
+
+**Fix**:
+- `engine.py`: Added `self._last_fitness_score: FitnessScore | None = None` and stores it each tick.
+- `viz.py`: Added three history lists (`_novelty_hist`, `_struct_hist`, `_chaos_hist`) and three new lines in the fitness panel:
+  - Novelty: `#00ff88` dashed green
+  - Structure: `#9966ff` dashed purple
+  - `-Chaos penalty`: `#ff4444` dotted red (shown negated so it goes below zero)
+  - A compact 2-column legend identifies each line.
+
+#### 41.1.6 Trophic Separation in Viz (`viz.py`)
+
+**Problem**: `al._trophic_separation` (spatial distance between predator and prey centroids) was computed every 5 ticks but never surfaced in the visualization.
+
+**Fix**: The trophic separation distance now appears in the 3D World panel title when > 0.5 voxels: `sep=N.Nvx`. This is a lightweight indicator that doesn't require layout changes.
+
+#### 41.1.7 Hall of Fame in Notable Agents Panel (`viz.py`)
+
+**Problem**: `tracker.top_elders()` and `tracker.top_prolific()` existed but were never called by the viz, so the all-time Hall of Fame data was computed but invisible.
+
+**Fix**: The notable agents panel now has three sections:
+1. Top-5 agents by energy (as before, row_h reduced to 0.11 for compact layout)
+2. Recent milestones (3 most recent)
+3. Hall of Fame (top elder + top prolific, shown in gold/teal if vertical space permits)
+
+### 41.2 Remaining Open Gaps
+
+These gaps were identified but not yet fixed. Ordered by impact:
+
+| Gap | File:Location | Impact | Fix Complexity |
+|-----|--------------|--------|----------------|
+| `_compute_species()` still inlines `genome_vector` logic | `agents.py:1010` | Low (duplication) | Trivial — call `genome_vector()` |
+| `_pop_history` / `_energy_history` in AgentLayer never consumed by viz | `agents.py:582` | Medium (dark data) | Add mean-energy trend line to population panel |
+| `_kin_energy_total` / `_stranger_energy_total` never visualized | `agents.py:960` | Medium (dark data) | Add kin/stranger ratio annotation to clade panel |
+| `agent.role` field set but tracker still recomputes `_role_suffix(a.genome)` | `tracker.py:151` | Negligible (perf) | `role=a.role` in `_refresh_live_notable()` |
+| `PatternDetector` is a stub — all returns 0/empty | `patterns.py` | High (broken feature) | Implement glider detection, cluster counting |
+| Missing events: reproductive monopoly, entropy death wave | `agents.py` | Medium (observability) | ~20 lines each; fire as UNEXPECTED events |
+| `SPECIES_THRESHOLD` normalization uses all 12 genes equally | `agents.py:1021` | Low (quality) | Weight by ecological relevance |
+| `FitnessScore.summary()` never called anywhere | `fitness.py:36` | Low | Wire to console output or status bar |
+
+### 41.3 Refactor Note: `_compute_species()` → `genome_vector()`
+
+The species clustering in `AgentLayer._compute_species()` computes the normalized genome vector inline:
+```python
+vec = np.array([
+    (getattr(agent.genome, k) - lo) / max(hi - lo, 1e-9)
+    for k, (lo, hi) in zip(keys, lo_his)
+])
+```
+This is now duplicated with `genome_vector()`. The refactor is a one-line change per loop body — safe to do in isolation without behavior risk.
+
+### 41.4 Design Decisions Made
+
+- **Role threshold constants are in `agents.py`**, not a shared `constants.py`. The role classification is logically part of the agent genome interpretation layer; centralizing further would create a new import dependency without much benefit at current codebase size.
+- **`agent.role` is cached as a string**, not an enum. String roles keep the serialization simple (`.clade` export format, biography module) and avoid adding an import dependency on an enum module.
+- **Fitness breakdown shown as raw component values** (not normalized to `[0,1]`). Raw values make it easy to see absolute magnitudes (e.g. `chaos_penalty = 40` vs `novelty = 8` immediately communicates a runaway chaos state).
+- **Hall of Fame uses all-time peaks** (not rolling window). An agent that died 500 ticks ago with age 300 stays in the Hall forever — this is intentional. Living champions update dynamically; dead ones are commemorated.
+
+---
+
+## 42. Ecology Events, Weather System & Dark-Data Viz (2026-04-24)
+
+### 42.1 Missing Ecology Events (`agents.py`)
+
+Two new UNEXPECTED events are now emitted by `AgentLayer.step()`:
+
+#### Entropy Death Wave
+```python
+ENTROPY_DEATH_WAVE_THRESH = 3   # deaths/tick from field chaos → wave event
+```
+Fires when `_entropy_deaths_tick >= ENTROPY_DEATH_WAVE_THRESH` in a single tick. This surfaces the Stage 5 entropy-stress kill mechanism as a named event that the adaptive AI and fitness system respond to. Previously, entropy deaths were tracked as a statistic but invisible to the event-driven layer.
+
+#### Reproductive Monopoly
+```python
+MONOPOLY_BIRTH_FRAC     = 0.60   # one clade ≥ 60% of births → monopoly
+MIN_BIRTHS_FOR_MONOPOLY = 5      # minimum births to check (avoids noise at low pop)
+```
+Fires when one clade produces ≥ 60% of all births in a single tick (with ≥ 5 total births). Signals competitive exclusion at the reproductive level — distinct from monoculture (which fires on species count). A monopoly can exist with multiple species if one clade's genomes are reproductively dominant.
+
+**Both events chain into the existing fitness/AI response pipeline** because they're appended to `_pending_events` which flushes into the engine's event log via `flush_events()` → `_agent_events` → `new_events`.
+
+### 42.2 Weather System (`weather.py` — new module)
+
+`WeatherSystem` is a self-contained module that produces transient Ψ field perturbations. Each tick it rolls a `WEATHER_TICK_PROB = 0.04` (4%) chance to spawn a new event, with up to `WEATHER_MAX_ACTIVE = 2` simultaneous events.
+
+#### Five Weather Types
+
+| Type | Event Kind | Effect | Parameters |
+|------|-----------|--------|------------|
+| `eddy` | NEW | Gaussian Ψ injection at random location | strength: 0.08–0.25, radius: 1.5–3.5 vx, dur: 10–25 t |
+| `drought` | UNEXPECTED | Gaussian Ψ depletion at random location | strength: 0.10–0.35, radius: 2.5–5.5 vx, dur: 15–35 t |
+| `thermal_bloom` | NEW | Strong Ψ injection (bonanza patch) | strength: 0.15–0.45, radius: 1.5–3.5 vx, dur: 5–15 t |
+| `signal_storm` | UNEXPECTED | Gaussian noise injected into signal field + mild Ψ jitter | strength: 0.25–0.65, radius: 2.5–5.0 vx, dur: 8–18 t |
+| `cold_snap` | UNEXPECTED | Global Ψ × (1 − strength) attenuation | strength: 0.04–0.18, radius: 5–9 vx (spatial footprint), dur: 12–25 t |
+
+#### Spatial Implementation
+
+Effects use a **toroidal Gaussian blob** computed via outer products of 1D arrays:
+```python
+dz = min(|zg − center_z|, sz_z − |zg − center_z|)   # toroidal wrapping
+blob = exp(−(dz² + dy² + dx²) / (2 × radius²))       # 3D Gaussian, float32
+psi += delta × blob
+```
+O(N) per axis — more efficient than `np.mgrid` for 3D grids.
+
+#### Engine Integration
+
+Weather runs at step **4.25** — after CA commit (`grid.set_state`) but before agents run (`agent_layer.step`). This means:
+- Agents see the weather-modified field when they move and eat
+- Weather effects propagate through agent behavior
+- Weather events flow into `new_events` → event log → fitness/AI pipeline
+
+```
+CA → noise → barrier → observer → fatigue → grid.set_state
+→ [4.25 weather.step(psi, sig)]
+→ agent_layer.step(psi, sig)
+→ patterns.detect → event_log → fitness
+```
+
+#### Active Weather Display
+
+The 3D world panel title shows active weather as a compact tag: `[edd+sig]` when eddy + signal_storm are simultaneously active. Uses first 3 chars of each event type.
+
+### 42.3 Dark-Data Viz (`viz.py`)
+
+Three previously tracked but invisible metrics are now surfaced:
+
+#### Mean Agent Energy (fitness panel, right axis)
+- `AgentLayer._energy_history` was tracked but never read by viz.
+- Now plotted as a dotted teal (`#00bbaa`) line on a secondary right axis of the **fitness panel** with its own 0–0.8 scale.
+- Mean energy and fitness often diverge interestingly: fitness can spike during chaos (NEW events) while mean energy is low (agents starving).
+
+#### Kin/Stranger Altruism Ratio (clade panel title)
+- `AgentLayer._kin_energy_total` and `_stranger_energy_total` were cumulative totals never shown in viz.
+- Now shown in the clade panel title as `kin=XX%` — the fraction of all altruistic energy transfers that went to kin (not strangers).
+- Values above 70% indicate strong kin selection operating; values near 50% suggest indiscriminate altruism; low values mean altruism is being exploited by strangers.
+
+#### Weather Indicator (3D world title)
+- Active weather event types shown in square brackets in the world panel title.
+- Example: `3D World · t=142  pop=87  H=61 P=26  spp=4  clades=7  [sig+dro]  season=0.82~`
+
+### 42.4 Updated Open Gaps (Section 41.2 Revised)
+
+| Gap | Status |
+|-----|--------|
+| `_compute_species()` inlines `genome_vector` | Still open (trivial — call `genome_vector()`) |
+| `_pop_history` dark data | Partially closed — `_energy_history` now shown; population trend not yet a viz line |
+| `_kin_energy_total` dark data | **Closed** — kin% shown in clade title |
+| `agent.role` recomputed in tracker | Still open (negligible perf) |
+| PatternDetector stub | **Closed** — full per-voxel stability tracking implemented |
+| Missing ecology events | **Closed** — entropy death wave + reproductive monopoly added |
+| `FitnessScore.summary()` never called | Still open |
+| Weather micro-events (Section 35) | **Closed** — `weather.py` implemented |
+| Mean energy dark data | **Closed** — now on fitness panel secondary axis |
+

@@ -920,7 +920,7 @@ export default function UniverseSimulation() {
               )}
             </div>
             {librarySnapshot.length === 0 ? (
-              <p className="text-[10px] text-gray-600 text-center py-3">No rules saved yet — run a universe then click → Next Universe</p>
+              <p className="text-[10px] text-gray-600 text-center py-3">No rules saved yet — let it run and save a live law automatically</p>
             ) : librarySnapshot.map((lr, i) => (
               <div key={i} className="bg-gray-800 rounded-lg px-3 py-2 border border-gray-700 mb-1.5">
                 <div className="flex items-start justify-between">
