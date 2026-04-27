@@ -572,6 +572,7 @@ interface VisStats {
   meanSpeed: number; energyRatio: number; complexity: number; fitness: number;
   phiFormula: string; legacyCount: number; legacySeeded: boolean;
   lawCount: number; sig: InvariantSig;
+  revivals?: number;
 }
 
 function Pill({ label, value, color = "text-gray-100" }: { label: string; value: string; color?: string }) {
@@ -617,6 +618,8 @@ export default function UniverseSimulation() {
   const bestRuleRef = useRef<PN>(mkNode());
   const bestWeightsRef = useRef<number[]>([1]);
   const bestSigRef = useRef<InvariantSig>({ meanAbs: 0, energyRatio: 0.5, spatialOrder: 0.5, stability: 0.5 });
+  const lowEnergyRef = useRef(0);
+  const revivalsRef = useRef(0);
 
   const [running, setRunning] = useState(true);
   const [showLibrary, setShowLibrary] = useState(false);
@@ -631,6 +634,7 @@ export default function UniverseSimulation() {
     meanSpeed: 0, energyRatio: 0, complexity: 0, fitness: 0,
     phiFormula: "initializing…", legacyCount: 0, legacySeeded: false,
     lawCount: 0, sig: { meanAbs: 0, energyRatio: 0.5, spatialOrder: 0.5, stability: 0.5 },
+    revivals: 0,
   });
 
   useEffect(() => {
@@ -653,6 +657,7 @@ export default function UniverseSimulation() {
       setUniverseHistory(savedSession.history);
       bestFitnessRef.current = savedSession.stats.fitness;
       bestSigRef.current = savedSession.stats.sig;
+      revivalsRef.current = savedSession.stats.revivals ?? 0;
       setStats(savedSession.stats);
     } else {
       const savedLib = loadLegacy();
@@ -730,6 +735,37 @@ export default function UniverseSimulation() {
           }
         }
 
+        // ── Extinction guard: if best field is collapsing toward zero, inject energy ──
+        const bestMeanAbs = bestMetrics ? bestMetrics.sig.meanAbs : 0;
+        if (bestMeanAbs < 0.4) {
+          lowEnergyRef.current++;
+        } else {
+          lowEnergyRef.current = 0;
+        }
+        if (lowEnergyRef.current >= 60) {
+          // Revive every sublattice: re-energize observers, kick momentum, soften memory
+          for (const sub of popRef.current) {
+            for (let k = 0; k < sub.obs.length; k++) {
+              const o = sub.obs[k];
+              for (let i = 0; i < N; i++) o[i] += randn() * 1.2;
+            }
+            for (let i = 0; i < N; i++) {
+              sub.omega[i] *= 0.5;
+              sub.momentum[i] += randn() * 0.3;
+            }
+          }
+          // Replace the worst-performing sublattice with a fresh one for genetic diversity
+          let worstIdx = 0, worstScore = Infinity;
+          for (let i = 0; i < popRef.current.length; i++) {
+            const s = fitnessScoresRef.current[i] ?? 0;
+            if (s < worstScore) { worstScore = s; worstIdx = i; }
+          }
+          popRef.current[worstIdx] = mkSubLat();
+          fitnessScoresRef.current[worstIdx] = 0;
+          revivalsRef.current++;
+          lowEnergyRef.current = 0;
+        }
+
         if (!dragRef.current.active) rotYRef.current += 0.005;
 
         const ctx = threeRef.current;
@@ -760,6 +796,7 @@ export default function UniverseSimulation() {
             phiFormula: bestFormula,
             legacyCount: legacyRef.current.length,
             lawCount: confirmedLaws, sig: m.sig,
+            revivals: revivalsRef.current,
           }));
         }
         if (sessionLoaded && tickRef.current % 10 === 0) {
@@ -784,6 +821,7 @@ export default function UniverseSimulation() {
               lawCount: confirmedLaws,
               legacySeeded: false,
               sig: bestSigRef.current,
+              revivals: revivalsRef.current,
             },
           });
         }
@@ -877,6 +915,7 @@ export default function UniverseSimulation() {
           <Pill label="Spatial Ord" value={`${(stats.sig.spatialOrder * 100).toFixed(1)}%`} color="text-blue-400" />
           <Pill label="Ep (pot.)"   value={stats.Ep.toFixed(1)}                        color="text-indigo-400" />
           <Pill label="Laws ⚖"      value={String(stats.lawCount)}                     color={lawsColor} />
+          <Pill label="Revivals ✺"  value={String(stats.revivals ?? 0)}                color={(stats.revivals ?? 0) > 0 ? "text-rose-400" : "text-gray-500"} />
         </div>
 
         {/* Controls */}
