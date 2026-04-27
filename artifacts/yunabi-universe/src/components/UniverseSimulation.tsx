@@ -11,6 +11,7 @@ const MAX_LEGACY = 8;
 const MAX_HISTORY = 30;
 const MAX_LAWS = 8;
 const LS_KEY = "yunabi_legacy_v3";
+const SESSION_KEY = "yunabi_session_v1";
 const OFFSET = (S - 1) / 2;
 
 // Physics
@@ -318,6 +319,29 @@ interface LegacyRule {
   sig: InvariantSig; isLaw: boolean; lawCount: number;
 }
 
+interface SavedSubLat {
+  alpha: number; beta: number; gamma: number; theta: number;
+  obs: number[][]; omega: number[]; rules: PN[]; weights: number[];
+  mass: number[]; momentum: number[]; prevCombined: number[];
+  sigAcc: SigAcc;
+}
+
+interface SavedSession {
+  universeRef: number;
+  tickRef: number;
+  genRef: number;
+  running: boolean;
+  rotY: number;
+  pitch: number;
+  pop: SavedSubLat[];
+  fitnessScores: number[];
+  combined: number[];
+  legacy: LegacyRule[];
+  laws: DiscoveredLaw[];
+  history: number[];
+  stats: VisStats;
+}
+
 interface DiscoveredLaw {
   sig: InvariantSig;
   label: string;
@@ -370,6 +394,8 @@ function saveLegacy(l: LegacyRule[]) { try { localStorage.setItem(LS_KEY, JSON.s
 function loadLegacy(): LegacyRule[] { try { const r = localStorage.getItem(LS_KEY); if (r) return JSON.parse(r); } catch {} return []; }
 function saveLaws(l: DiscoveredLaw[]) { try { localStorage.setItem(LS_KEY + "_laws", JSON.stringify(l)); } catch {} }
 function loadLaws(): DiscoveredLaw[] { try { const r = localStorage.getItem(LS_KEY + "_laws"); if (r) return JSON.parse(r); } catch {} return []; }
+function saveSession(s: SavedSession) { try { localStorage.setItem(SESSION_KEY, JSON.stringify(s)); } catch {} }
+function loadSession(): SavedSession | null { try { const r = localStorage.getItem(SESSION_KEY); if (r) return JSON.parse(r); } catch {} return null; }
 
 // ===================== THREE.JS CONTEXT =====================
 interface ThreeCtx {
@@ -484,6 +510,34 @@ function drawLattice2D(canvas: HTMLCanvasElement, state: Float32Array) {
   }
 }
 
+function serializeSubLat(sub: SubLat): SavedSubLat {
+  return {
+    alpha: sub.alpha, beta: sub.beta, gamma: sub.gamma, theta: sub.theta,
+    obs: sub.obs.map(o => Array.from(o)),
+    omega: Array.from(sub.omega),
+    rules: sub.rules,
+    weights: [...sub.weights],
+    mass: Array.from(sub.mass),
+    momentum: Array.from(sub.momentum),
+    prevCombined: Array.from(sub.prevCombined),
+    sigAcc: { ...sub.sigAcc },
+  };
+}
+
+function reviveSubLat(saved: SavedSubLat): SubLat {
+  return {
+    alpha: saved.alpha, beta: saved.beta, gamma: saved.gamma, theta: saved.theta,
+    obs: saved.obs.map(o => Float32Array.from(o)),
+    omega: Float32Array.from(saved.omega),
+    rules: saved.rules,
+    weights: saved.weights,
+    mass: Float32Array.from(saved.mass),
+    momentum: Float32Array.from(saved.momentum),
+    prevCombined: Float32Array.from(saved.prevCombined),
+    sigAcc: saved.sigAcc,
+  };
+}
+
 // ===================== SPARKLINE =====================
 function SparkLine({ data }: { data: number[] }) {
   if (data.length < 2) return <p className="text-[10px] text-gray-600 text-center py-2">Run more universes to see the trend</p>;
@@ -568,6 +622,7 @@ export default function UniverseSimulation() {
   const [showLibrary, setShowLibrary] = useState(false);
   const [showPresets, setShowPresets] = useState(false);
   const [showLaws, setShowLaws] = useState(false);
+  const [sessionLoaded, setSessionLoaded] = useState(false);
   const [librarySnapshot, setLibrarySnapshot] = useState<LegacyRule[]>([]);
   const [lawsSnapshot, setLawsSnapshot] = useState<DiscoveredLaw[]>([]);
   const [universeHistory, setUniverseHistory] = useState<number[]>([]);
@@ -578,65 +633,51 @@ export default function UniverseSimulation() {
     lawCount: 0, sig: { meanAbs: 0, energyRatio: 0.5, spatialOrder: 0.5, stability: 0.5 },
   });
 
-  const resetSim = useCallback((isFirst = false) => {
-    if (!isFirst && bestFitnessRef.current > 0) {
-      const incoming: LegacyRule = {
-        rule: bestRuleRef.current,
-        companions: [],
-        weights: bestWeightsRef.current,
-        score: bestFitnessRef.current,
-        fitness: bestFitnessRef.current,
-        universe: universeRef.current,
-        sig: bestSigRef.current,
-        isLaw: false,
-        lawCount: 0,
-      };
-      const [updatedLaws, matched] = detectAndUpdateLaws(
-        discoveredLawsRef.current, incoming, legacyRef.current, universeRef.current
-      );
-      discoveredLawsRef.current = updatedLaws;
-      if (matched) saveLaws(updatedLaws);
-      legacyRef.current = mergeLegacy(legacyRef.current, [incoming]);
-      saveLegacy(legacyRef.current);
-      setUniverseHistory(h => [...h.slice(-MAX_HISTORY + 1), bestFitnessRef.current]);
-      setLawsSnapshot([...discoveredLawsRef.current]);
-    }
-
-    const legacy = legacyRef.current;
-    const seeded = legacy.length > 0 && !isFirst;
-    const newPop: SubLat[] = [];
-    if (seeded) {
-      for (let i = 0; i < Math.min(2, legacy.length); i++) {
-        const sub = mkSubLat();
-        sub.rules = [mutNode(legacy[i].rule, 0.08), mkNode()];
-        sub.weights = [...legacy[i].weights, 0.5];
-        newPop.push(sub);
-      }
-    }
-    while (newPop.length < POP_SIZE) newPop.push(mkSubLat());
-
-    popRef.current = newPop;
-    fitnessScoresRef.current = new Array(POP_SIZE).fill(0);
-    combinedRef.current = new Float32Array(N);
-    tickRef.current = 0; genRef.current = 0;
-    bestFitnessRef.current = 0; bestRuleRef.current = mkNode();
-    bestWeightsRef.current = [1]; bestSigRef.current = { meanAbs: 0, energyRatio: 0.5, spatialOrder: 0.5, stability: 0.5 };
-    universeRef.current += 1;
-    setLibrarySnapshot([...legacyRef.current]);
-    setStats(s => ({
-      ...s, universe: universeRef.current, generation: 0, ESR: 0, complexity: 0, fitness: 0,
-      legacyCount: legacy.length, legacySeeded: seeded,
-      lawCount: discoveredLawsRef.current.filter(l => l.matchCount >= LAW_MATCHES).length,
-    }));
-  }, []);
-
   useEffect(() => {
-    const savedLib = loadLegacy();
-    if (savedLib.length > 0) { legacyRef.current = savedLib; setLibrarySnapshot(savedLib); }
-    const savedLaws = loadLaws();
-    if (savedLaws.length > 0) { discoveredLawsRef.current = savedLaws; setLawsSnapshot(savedLaws); }
-    resetSim(true);
-  }, [resetSim]);
+    const savedSession = loadSession();
+    if (savedSession) {
+      universeRef.current = savedSession.universeRef;
+      tickRef.current = savedSession.tickRef;
+      genRef.current = savedSession.genRef;
+      rotYRef.current = savedSession.rotY;
+      pitchRef.current = savedSession.pitch;
+      runningRef.current = savedSession.running;
+      setRunning(savedSession.running);
+      popRef.current = savedSession.pop.map(reviveSubLat);
+      fitnessScoresRef.current = savedSession.fitnessScores;
+      combinedRef.current = Float32Array.from(savedSession.combined);
+      legacyRef.current = savedSession.legacy;
+      discoveredLawsRef.current = savedSession.laws;
+      setLibrarySnapshot(savedSession.legacy);
+      setLawsSnapshot(savedSession.laws);
+      setUniverseHistory(savedSession.history);
+      bestFitnessRef.current = savedSession.stats.fitness;
+      bestSigRef.current = savedSession.stats.sig;
+      setStats(savedSession.stats);
+    } else {
+      const savedLib = loadLegacy();
+      if (savedLib.length > 0) { legacyRef.current = savedLib; setLibrarySnapshot(savedLib); }
+      const savedLaws = loadLaws();
+      if (savedLaws.length > 0) { discoveredLawsRef.current = savedLaws; setLawsSnapshot(savedLaws); }
+      const newPop: SubLat[] = [];
+      while (newPop.length < POP_SIZE) newPop.push(mkSubLat());
+      popRef.current = newPop;
+      fitnessScoresRef.current = new Array(POP_SIZE).fill(0);
+      combinedRef.current = new Float32Array(N);
+      universeRef.current = 1;
+      tickRef.current = 0;
+      genRef.current = 0;
+      setStats(s => ({
+        ...s,
+        universe: 1,
+        generation: 0,
+        legacyCount: legacyRef.current.length,
+        legacySeeded: false,
+        lawCount: discoveredLawsRef.current.filter(l => l.matchCount >= LAW_MATCHES).length,
+      }));
+    }
+    setSessionLoaded(true);
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -720,6 +761,31 @@ export default function UniverseSimulation() {
             legacyCount: legacyRef.current.length,
             lawCount: confirmedLaws, sig: m.sig,
           }));
+        }
+        if (sessionLoaded && tickRef.current % 10 === 0) {
+          const confirmedLaws = discoveredLawsRef.current.filter(l => l.matchCount >= LAW_MATCHES).length;
+          saveSession({
+            universeRef: universeRef.current,
+            tickRef: tickRef.current,
+            genRef: genRef.current,
+            running: runningRef.current,
+            rotY: rotYRef.current,
+            pitch: pitchRef.current,
+            pop: popRef.current.map(serializeSubLat),
+            fitnessScores: [...fitnessScoresRef.current],
+            combined: Array.from(combinedRef.current),
+            legacy: [...legacyRef.current],
+            laws: [...discoveredLawsRef.current],
+            history: [...universeHistory],
+            stats: {
+              ...stats,
+              fitness: bestFitnessRef.current,
+              legacyCount: legacyRef.current.length,
+              lawCount: confirmedLaws,
+              legacySeeded: false,
+              sig: bestSigRef.current,
+            },
+          });
         }
       } else {
         if (!dragRef.current.active) rotYRef.current += 0.002;
@@ -817,9 +883,6 @@ export default function UniverseSimulation() {
         <div className="mt-3 flex flex-wrap gap-2 justify-center">
           <button onClick={togglePause} className="px-4 py-2 rounded text-sm font-medium bg-gray-700 hover:bg-gray-600 border border-gray-600 transition-all">
             {running ? "⏸ Pause" : "▶ Resume"}<span className="text-xs text-gray-400 ml-1">[Space]</span>
-          </button>
-          <button onClick={() => resetSim(false)} className="px-4 py-2 rounded text-sm font-medium bg-amber-900/60 hover:bg-amber-800/60 border border-amber-700/50 text-amber-200 transition-all">
-            → Next Universe
           </button>
           <button onClick={() => { setShowPresets(p => !p); setShowLibrary(false); setShowLaws(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showPresets ? "bg-violet-800 border-violet-600 text-violet-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
             ⚗ Inject Rule
