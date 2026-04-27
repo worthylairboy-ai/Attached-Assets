@@ -1,0 +1,109 @@
+"""patterns.py — PatternDetector: per-voxel stability tracking + prime event emission.
+
+Tracks how long each voxel has been continuously "alive" (psi > ALIVE_THRESH).
+
+Each tick:
+  - Alive cells accumulate age; dead cells reset to 0.
+  - NEW event fires when a burst of voxels just crossed STABLE_MIN_AGE (fresh structure).
+  - IRREDUCIBLE event fires when max stable age crosses a milestone (persistent structure).
+
+Provides to engine:
+  - stability_map()       — int32 ndarray same shape as psi; cell value = consecutive alive ticks
+  - alive_stable_count()  — cells with age >= STABLE_MIN_AGE (feeds fitness quality component)
+  - irreducible_age       — current max stable age (used by homeostat fatigue)
+  - novelty_drought(t)    — ticks since last NEW event (feeds strategy / discovery)
+"""
+from __future__ import annotations
+
+import numpy as np
+
+from events import PrimeEvent
+
+
+# ── tunables ──────────────────────────────────────────────────────────────
+
+_ALIVE_THRESH      = 0.50   # voxel is "alive" if psi > this
+_STABLE_MIN_AGE    = 3      # ticks alive before a cell counts as stably alive
+_NEW_CELL_THRESH   = 5      # newly-stable cells per tick needed to fire a NEW event
+_IRRED_MILESTONES  = (30, 60, 100, 150, 200)  # age thresholds → IRREDUCIBLE event
+
+
+class PatternDetector:
+    """Per-voxel stability tracker that emits prime events for the engine."""
+
+    def __init__(self) -> None:
+        self._age_map:     np.ndarray | None = None   # shape = psi.shape, dtype int32
+        self._irred_fired: set[int]           = set()  # milestones already fired this run
+        self._last_new_t:  int                = -1     # last tick a NEW event fired (-1=never)
+        self.irreducible_age: int             = 0      # max stable age this tick
+
+    # ── public API ────────────────────────────────────────────────────────
+
+    def detect(self, psi: np.ndarray, t: int) -> list[PrimeEvent]:
+        """Update age map; return NEW / IRREDUCIBLE prime events for this tick."""
+        alive = psi > _ALIVE_THRESH
+
+        # Initialise or resize age map (handles grid shape changes gracefully)
+        if self._age_map is None or self._age_map.shape != psi.shape:
+            self._age_map = np.zeros(psi.shape, dtype=np.int32)
+
+        # Increment alive cells; reset dead cells
+        self._age_map[alive]  += 1
+        self._age_map[~alive]  = 0
+
+        max_age = int(self._age_map.max())
+        self.irreducible_age = max_age
+
+        # Clear irred milestones that are above current max_age — if a
+        # structure collapsed and a new one later reaches the same age,
+        # the milestone should fire again for the new structure.
+        self._irred_fired = {ms for ms in self._irred_fired if max_age >= ms}
+
+        events: list[PrimeEvent] = []
+
+        # ── NEW event: burst of cells that just reached stable age ────────
+        newly_stable = int((self._age_map == _STABLE_MIN_AGE).sum())
+        if newly_stable >= _NEW_CELL_THRESH:
+            self._last_new_t = t
+            events.append(PrimeEvent(
+                t=t, kind="NEW",
+                description=(
+                    f"stable cluster: {newly_stable} voxels consolidated "
+                    f"(age={_STABLE_MIN_AGE})"
+                ),
+                payload={"newly_stable": newly_stable, "t": t},
+            ))
+
+        # ── IRREDUCIBLE event: milestone ages ─────────────────────────────
+        for ms in _IRRED_MILESTONES:
+            if ms not in self._irred_fired and max_age >= ms:
+                self._irred_fired.add(ms)
+                count_at = int((self._age_map >= ms).sum())
+                events.append(PrimeEvent(
+                    t=t, kind="IRREDUCIBLE",
+                    description=(
+                        f"structure persisted {ms} ticks — "
+                        f"{count_at} voxel(s) still alive"
+                    ),
+                    payload={"age_milestone": ms, "cell_count": count_at, "t": t},
+                ))
+
+        return events
+
+    def stability_map(self) -> np.ndarray:
+        """Per-voxel stable age (same shape as psi). Empty before first detect()."""
+        if self._age_map is None:
+            return np.array([], dtype=np.int32)
+        return self._age_map
+
+    def alive_stable_count(self) -> int:
+        """Count of voxels with stable age >= _STABLE_MIN_AGE."""
+        if self._age_map is None:
+            return 0
+        return int((self._age_map >= _STABLE_MIN_AGE).sum())
+
+    def novelty_drought(self, t: int) -> int:
+        """Ticks since last NEW event. Returns t if none has ever fired (cold start)."""
+        if self._last_new_t < 0:
+            return t
+        return max(0, t - self._last_new_t)

@@ -10,6 +10,15 @@ import {
   serializeBarrier, reviveBarrier, BS, BARRIER_A_END, BARRIER_B_START,
 } from "../simulation/barrier";
 import type { BarrierField, SavedBarrier } from "../simulation/barrier";
+import {
+  createWeather, tickWeather, weatherStats, serializeWeather, reviveWeather,
+} from "../simulation/weather";
+import type { WeatherSystem, SavedWeather } from "../simulation/weather";
+import {
+  createPatterns, detectPatterns, aliveStableCount, noveltyDrought,
+  serializePatterns, revivePatterns,
+} from "../simulation/patterns";
+import type { PatternDetector, SavedPatterns } from "../simulation/patterns";
 
 // ===================== CONSTANTS =====================
 const S = 6;
@@ -352,6 +361,8 @@ interface SavedSession {
   stats: VisStats;
   world?: SavedWorld;
   barrier?: SavedBarrier;
+  weather?: SavedWeather;
+  patterns?: SavedPatterns;
 }
 
 interface DiscoveredLaw {
@@ -655,6 +666,10 @@ interface VisStats {
   events?: { t: number; type: string; description: string }[];
   // Sign-crossing barrier
   barrierAMean?: number; barrierBMean?: number; barrierCross?: number; barrierFlips?: number;
+  // Weather + patterns
+  weatherActive?: number; weatherKinds?: string[];
+  stableCells?: number; oldestAge?: number; longestStreak?: number;
+  newBursts?: number; noveltyDrought?: number;
 }
 
 function Pill({ label, value, color = "text-gray-100" }: { label: string; value: string; color?: string }) {
@@ -706,6 +721,8 @@ export default function UniverseSimulation() {
   const latticeAbsRef = useRef<Float32Array>(new Float32Array(N));
   const barrierRef = useRef<BarrierField | null>(null);
   const barrierCanvasRef = useRef<HTMLCanvasElement>(null);
+  const weatherRef = useRef<WeatherSystem | null>(null);
+  const patternsRef = useRef<PatternDetector | null>(null);
 
   const [running, setRunning] = useState(true);
   const [showLibrary, setShowLibrary] = useState(false);
@@ -746,6 +763,8 @@ export default function UniverseSimulation() {
       revivalsRef.current = savedSession.stats.revivals ?? 0;
       worldRef.current = savedSession.world ? reviveWorld(savedSession.world) : createWorld();
       barrierRef.current = savedSession.barrier ? reviveBarrier(savedSession.barrier) : createBarrier();
+      weatherRef.current = savedSession.weather ? reviveWeather(savedSession.weather) : createWeather();
+      patternsRef.current = savedSession.patterns ? revivePatterns(savedSession.patterns) : createPatterns(N);
       setStats(savedSession.stats);
     } else {
       const savedLib = loadLegacy();
@@ -762,6 +781,8 @@ export default function UniverseSimulation() {
       genRef.current = 0;
       worldRef.current = createWorld();
       barrierRef.current = createBarrier();
+      weatherRef.current = createWeather();
+      patternsRef.current = createPatterns(N);
       setStats(s => ({
         ...s,
         universe: 1,
@@ -864,6 +885,32 @@ export default function UniverseSimulation() {
           tickWorld(worldRef.current, lat);
         }
 
+        // ── Weather: transient Gaussian Ψ perturbations ──
+        if (weatherRef.current) {
+          const wResult = tickWeather(weatherRef.current, combinedRef.current, S, tickRef.current);
+          if (wResult.spawned && worldRef.current) {
+            const w = worldRef.current;
+            w.events.push({ t: w.tick, type: `weather:${wResult.spawned.kind}`, description: wResult.spawned.description });
+            if (w.events.length > 60) w.events.shift();
+          }
+        }
+
+        // ── Pattern detection: voxel age tracking → NEW + IRREDUCIBLE events ──
+        if (patternsRef.current) {
+          const pEvents = detectPatterns(patternsRef.current, combinedRef.current, tickRef.current);
+          if (pEvents.length > 0 && worldRef.current) {
+            const w = worldRef.current;
+            for (const ev of pEvents) {
+              w.events.push({
+                t: w.tick,
+                type: ev.kind === "NEW" ? "new-cluster" : "irreducible",
+                description: ev.description,
+              });
+            }
+            while (w.events.length > 60) w.events.shift();
+          }
+        }
+
         // ── Sign-crossing barrier: bidirectional coupling with main Ψ ──
         if (barrierRef.current) {
           const cf = combinedRef.current;
@@ -934,6 +981,23 @@ export default function UniverseSimulation() {
                 barrierFlips: br.flipCount,
               };
             })(),
+            ...((): Partial<VisStats> => {
+              const ws = weatherRef.current;
+              if (!ws) return {};
+              const wstats = weatherStats(ws);
+              return { weatherActive: wstats.activeCount, weatherKinds: wstats.activeKinds };
+            })(),
+            ...((): Partial<VisStats> => {
+              const pd = patternsRef.current;
+              if (!pd) return {};
+              return {
+                stableCells: aliveStableCount(pd),
+                oldestAge: pd.irreducibleAge,
+                longestStreak: pd.longestStreak,
+                newBursts: pd.newBurstCount,
+                noveltyDrought: noveltyDrought(pd, tickRef.current),
+              };
+            })(),
           }));
         }
         if (sessionLoaded && tickRef.current % 10 === 0) {
@@ -962,6 +1026,8 @@ export default function UniverseSimulation() {
             },
             world: worldRef.current ? serializeWorld(worldRef.current) : undefined,
             barrier: barrierRef.current ? serializeBarrier(barrierRef.current) : undefined,
+            weather: weatherRef.current ? serializeWeather(weatherRef.current) : undefined,
+            patterns: patternsRef.current ? serializePatterns(patternsRef.current) : undefined,
           });
         }
       } else {
@@ -1118,6 +1184,19 @@ export default function UniverseSimulation() {
           <Pill label={stats.armsRace ? "Red Queen 🔥" : "Group Sel."} value={`${((stats.groupRatio ?? 0) * 100).toFixed(0)}%`} color={stats.armsRace ? "text-rose-400" : "text-cyan-300"} />
         </div>
 
+        {/* Weather + pattern stability */}
+        <div className="mt-2 grid grid-cols-2 sm:grid-cols-5 gap-2">
+          <Pill
+            label={(stats.weatherKinds && stats.weatherKinds.length > 0) ? `Weather · ${stats.weatherKinds.join(", ")}` : "Weather"}
+            value={String(stats.weatherActive ?? 0)}
+            color={(stats.weatherActive ?? 0) > 0 ? "text-sky-300" : "text-gray-500"}
+          />
+          <Pill label="Stable cells"   value={String(stats.stableCells ?? 0)}   color={(stats.stableCells ?? 0) > 0 ? "text-emerald-300" : "text-gray-500"} />
+          <Pill label="Oldest age"     value={String(stats.oldestAge ?? 0)}     color="text-yellow-300" />
+          <Pill label="Longest streak" value={String(stats.longestStreak ?? 0)} color="text-amber-300" />
+          <Pill label="NEW bursts"     value={String(stats.newBursts ?? 0)}     color="text-teal-300" />
+        </div>
+
         {/* Sign-crossing barrier */}
         <div className="mt-3 p-3 bg-gray-900/60 border border-gray-800 rounded-lg flex flex-col sm:flex-row items-center gap-3">
           <div className="flex flex-col items-center">
@@ -1158,6 +1237,9 @@ export default function UniverseSimulation() {
                     e.type === "ice-age" ? "text-blue-400" :
                     e.type === "fertility-bloom" ? "text-lime-400" :
                     e.type === "polarity-flip" ? "text-fuchsia-400" :
+                    e.type === "new-cluster" ? "text-emerald-300" :
+                    e.type === "irreducible" ? "text-yellow-300" :
+                    e.type.startsWith("weather:") ? "text-sky-300" :
                     "text-amber-400"
                   }>{e.type}</span>
                   <span className="text-gray-400 truncate">{e.description}</span>

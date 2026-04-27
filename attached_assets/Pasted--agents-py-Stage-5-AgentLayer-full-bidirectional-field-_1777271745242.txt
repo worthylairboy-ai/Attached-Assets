@@ -1,0 +1,1232 @@
+"""agents.py — Stage 5 AgentLayer: full bidirectional field-agent coevolution.
+
+Agents live inside the Ψ field (any 3D shape). Each tick they:
+  1. Sense local voxel values in their neighborhood
+  2. Move toward/away from high-value voxels (genome: move_bias)
+  3. Eat from the field — carnivores pay a field-efficiency penalty
+  4. Pay a metabolic cost + entropy stress (local Ψ chaos → extra burn)
+  5. Niche construction: surplus agents deposit Ψ at their location
+  6. Age-based death: each agent has a genome-influenced max lifespan
+  7. Share energy with neighbours if altruistic
+  8. Predation pass: carnivores steal energy from co-located prey
+  9. Reproduce when energy > niche-adjusted threshold (rich Ψ → easier)
+  10. Die when energy ≤ 0
+
+Stage 5 — bidirectional field-agent coupling:
+  Entropy stress    — local Ψ variance raises metabolic cost; agents in
+    chaotic field regions burn faster, selecting for field-tracking genomes.
+  Niche pressure    — local Ψ level shifts reproduction threshold; lush
+    patches accelerate booms, barren patches suppress them.  This makes
+    field macro-structure directly visible to selection.
+  Density grazing   — crowded voxels deplete faster than the CA restores;
+    forces spatial dispersal and prevents indefinite pile-ups at cap.
+  Age-based death   — each agent has a lifespan (MAX_AGE ± jitter ticks)
+    so generational turnover continues even at population cap.  Fixes the
+    "fat and lazy" energy-accumulation freeze seen at 500 ticks.
+
+The field (Ψ) is modified in-place so emergence detection sees agent
+effects — depletion, construction, corpse returns, and density grazing
+create spatial structure the field rule must refill, coupling ecology to
+field dynamics in both directions.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import NamedTuple
+
+import numpy as np
+
+
+# ── Genome parameter ranges ────────────────────────────────────────────────
+
+GENOME_SPEC: dict[str, tuple[float, float]] = {
+    "sense_radius":      (1.0, 3.0),   # neighbourhood sensing range (voxels)
+    "move_bias":         (-1.0, 1.0),  # +1=seek high Ψ, -1=flee high Ψ
+    "eat_rate":          (0.01, 0.06), # Ψ extracted per tick (lowered ceiling)
+    "metabolic_cost":    (0.02, 0.06), # energy burned per tick just to exist
+    "reproduce_at":      (0.25, 0.55), # energy threshold to split
+    "mutation_rate":     (0.01, 0.15), # std-dev of child genome perturbation
+    "altruism":          (0.0, 0.50),  # fraction of surplus energy shared
+    # Stage 3 — trophic structure + niche construction
+    "predator_bias":     (0.0, 1.0),   # 0=pure herbivore, 1=pure carnivore
+    "build_rate":        (0.0, 0.04),  # Ψ deposited per tick as niche construction
+    "memory_weight":     (0.0, 1.0),   # Stage 7: how much agent trusts its spatial memory
+    # Stage 8 — chemical signaling
+    "signal_sensitivity":(0.0, 1.0),  # how strongly agent responds to chemical signals
+    "signal_emit_rate":  (0.0, 1.0),  # how strongly agent emits food/danger signals
+}
+
+# ── Global tuning constants ────────────────────────────────────────────────
+
+INITIAL_ENERGY    = 0.25   # energy every newborn agent starts with
+CORPSE_RETURN     = 0.50   # fraction of agent energy returned to field on death
+REPRODUCTION_COST = 0.20   # energy paid by parent to produce one offspring
+MAX_POPULATION    = 200    # soft guidance cap — deaths open slots immediately
+STARVATION_FLOOR  = 0.05   # voxels below this value provide no food
+MOVE_NOISE        = 0.10   # random chance to ignore gradient and move randomly
+
+# ── Trophic / niche-construction constants ────────────────────────────────
+
+PREDATOR_THRESHOLD       = 0.50   # predator_bias above this → active carnivore
+PREDATION_RATE           = 0.08   # max fraction of prey energy stolen per attack
+PREDATION_PREY_THRESHOLD = 0.30   # prey with predator_bias ≥ this resist predation
+PREDATION_FIELD_PENALTY  = 0.50   # carnivores eat field at (1-bias*penalty) efficiency
+NICHE_BUILD_SURPLUS_FRAC = 1.50   # build only when energy > reproduce_at × this
+TROPHIC_PREDATOR_FRAC    = 0.30   # predator fraction for bloom event
+TROPHIC_CRASH_FRAC       = 0.30   # prey decline fraction for crash event
+
+# ── Stage 4: spatial coevolution (flee / chase) ────────────────────────────
+
+FLEE_WEIGHT  = 0.60   # score penalty per predator in candidate voxel (prey flee)
+HUNT_WEIGHT  = 0.40   # score bonus per prey in candidate voxel (predator hunts)
+# Both scale with sense_radius so better senses = stronger flee/hunt response.
+
+# ── Stage 5: bidirectional field-agent coupling ─────────────────────────────
+
+MAX_AGE              = 150    # base lifespan in ticks before forced death
+MAX_AGE_JITTER       = 50     # each agent gets rng-drawn offset in [-jitter, +jitter]
+AGE_LIFESPAN_GENOME  = 0.30   # genome multiplier on lifespan: (1 + scale × sense_radius_norm)
+
+ENTROPY_STRESS_SCALE = 0.012  # extra metabolic burn per unit of local Ψ std-dev
+ENTROPY_STRESS_RADIUS = 1     # voxel radius used to measure local Ψ chaos (27 voxels)
+
+DENSITY_PRESSURE_THRESH = 4   # agents per voxel beyond this trigger grazing pressure
+DENSITY_GRAZING_RATE    = 0.025  # extra Ψ depleted per excess agent per tick
+
+NICHE_STRESS_SCALE   = 0.40   # how much local Ψ level shifts reproduction threshold
+#   effective_reproduce_at = genome.reproduce_at × (1 + scale × (0.5 - local_psi))
+#   local_psi > 0.5 → threshold drops (boom); < 0.5 → threshold rises (bust)
+
+# ── Stage 6: sexual reproduction + crossover ────────────────────────────────
+
+MATING_COMPAT_BIAS  = 0.45   # max |predator_bias| difference allowed between mates
+#   0.45 means herbivores (0.0-0.3) and mid-range (0.3-0.6) can hybridise;
+#   pure carnivores (>0.7) stay reproductively isolated from pure herbivores
+SEXUAL_COST_FACTOR  = 0.60   # each parent pays this × REPRODUCTION_COST (total 1.2×)
+#   sexual reproduction costs slightly more overall (0.24 vs 0.20 asexual)
+#   but crossover offspring explore a wider genome neighbourhood
+MATING_SEARCH_RADIUS = 2     # voxel radius for mate search (capped for performance)
+
+# ── Stage 7: spatial memory ─────────────────────────────────────────────────
+
+MEMORY_ALPHA      = 0.30   # EMA weight when updating a remembered voxel value
+MEMORY_DECAY      = 0.92   # per-tick decay applied to all memory slots
+MEMORY_MAX_VOXELS = 15     # max remembered voxels per agent
+MEMORY_MIN_VAL    = 0.02   # prune memory entries below this value
+
+# ── Stage 7: kin selection ──────────────────────────────────────────────────
+
+KIN_MAX_DEPTH = 4     # BFS depth for ancestor search when computing relatedness
+KIN_MIN_SHARE = 0.05  # floor weight for strangers — ensures small trickle to non-kin
+
+# ── Stage 8: chemical signaling ─────────────────────────────────────────────
+
+SIGNAL_FOOD_SCALE   = 0.40   # signal strength added per unit Ψ eaten (food trail)
+SIGNAL_DANGER_SCALE = 0.60   # danger signal emitted when prey detects co-located predator
+
+# ── Species-tracking / ecology constants ───────────────────────────────────
+
+SPECIES_THRESHOLD        = 0.30   # max normalized genome distance within one species
+SPECIES_TRACK_INTERVAL   = 5      # recompute species every N ticks
+BLOOM_THRESHOLD          = 0.20   # pop growth fraction → NEW event
+CRASH_THRESHOLD          = 0.20   # pop drop fraction → UNEXPECTED event
+MIN_EVENT_POPULATION     = 50     # ignore bloom/crash during initial growth phase
+MONOCULTURE_STREAK_TICKS = 15     # consecutive monoculture ticks → UNEXPECTED + AI pressure
+MONOPOLY_BIRTH_FRAC      = 0.60   # one clade ≥ this share of births in a tick → UNEXPECTED
+MIN_BIRTHS_FOR_MONOPOLY  = 5      # minimum total births required to check monopoly
+ENTROPY_DEATH_WAVE_THRESH = 3     # entropy deaths per tick to fire UNEXPECTED wave
+ELITE_SURVIVORS          = 4      # best genomes rescued when population hits zero
+
+_NEXT_ID = 0
+
+
+def _new_id() -> int:
+    global _NEXT_ID
+    _NEXT_ID += 1
+    return _NEXT_ID
+
+
+# ── Role classification thresholds ────────────────────────────────────────
+
+ROLE_PREDATOR_HIGH = 0.70   # predator_bias above this → Hunter
+ROLE_PREDATOR_LOW  = 0.30   # predator_bias below this → herbivore roles
+ROLE_BUILD_MIN     = 0.025  # build_rate above this (+ low predator) → Builder
+ROLE_ALTRUISM_MIN  = 0.30   # altruism above this (+ low predator) → Kin
+ROLE_MEMORY_HIGH   = 0.70   # memory_weight above this → Sage
+ROLE_SIGNAL_HIGH   = 0.60   # signal_sensitivity above this → Scout
+
+
+# ── Agent naming ──────────────────────────────────────────────────────────
+
+_CLADE_SYLLABLES: list[str] = [
+    "Val", "Ori", "Zeth", "Kas", "Mir", "Nox", "Sol", "Vex",
+    "Aur", "Fen", "Kyr", "Lux", "Thal", "Vor", "Ash", "Bor",
+    "Cal", "Dran", "Era", "Fal", "Grix", "Hael", "Ivo", "Jorn",
+]
+
+
+def _clade_prefix(clade_id: int) -> str:
+    n = len(_CLADE_SYLLABLES)
+    if clade_id < n:
+        return _CLADE_SYLLABLES[clade_id % n]
+    a = _CLADE_SYLLABLES[(clade_id // n) % n]
+    b = _CLADE_SYLLABLES[clade_id % n].lower()
+    return a + b
+
+
+def _role_suffix(genome: "Genome") -> str:
+    if genome.predator_bias > ROLE_PREDATOR_HIGH:
+        return "Hunter"
+    if genome.predator_bias < ROLE_PREDATOR_LOW and genome.build_rate > ROLE_BUILD_MIN:
+        return "Builder"
+    if genome.predator_bias < ROLE_PREDATOR_LOW and genome.altruism > ROLE_ALTRUISM_MIN:
+        return "Kin"
+    if genome.predator_bias < ROLE_PREDATOR_LOW:
+        return "Grazer"
+    if genome.memory_weight > ROLE_MEMORY_HIGH:
+        return "Sage"
+    if genome.signal_sensitivity > ROLE_SIGNAL_HIGH:
+        return "Scout"
+    return "Rover"
+
+
+def _generate_agent_name(genome: "Genome", clade_id: int, birth_index: int) -> str:
+    return f"{_clade_prefix(clade_id)}-{_role_suffix(genome)}-{birth_index:02d}"
+
+
+def genome_vector(genome: "Genome") -> np.ndarray:
+    """Normalized 12D genome vector in [0, 1]^12 — used for species distance."""
+    return np.array([
+        (getattr(genome, k) - lo) / max(hi - lo, 1e-9)
+        for k, (lo, hi) in GENOME_SPEC.items()
+    ], dtype=float)
+
+
+def genome_distance(g1: "Genome", g2: "Genome") -> float:
+    """Euclidean distance in normalized genome space."""
+    return float(np.linalg.norm(genome_vector(g1) - genome_vector(g2)))
+
+
+# ── Genome ─────────────────────────────────────────────────────────────────
+
+class Genome(NamedTuple):
+    sense_radius:   float
+    move_bias:      float
+    eat_rate:       float
+    metabolic_cost: float
+    reproduce_at:   float
+    mutation_rate:  float
+    altruism:       float
+    predator_bias:  float   # Stage 3: 0=herbivore, 1=carnivore
+    build_rate:     float   # Stage 3: niche construction rate
+    memory_weight:      float   # Stage 7: strength of spatial memory pull
+    signal_sensitivity: float   # Stage 8: how strongly agent responds to chemical signals
+    signal_emit_rate:   float   # Stage 8: how strongly agent emits food/danger signals
+
+    @staticmethod
+    def random(rng: np.random.Generator) -> "Genome":
+        return Genome(**{
+            k: float(rng.uniform(lo, hi))
+            for k, (lo, hi) in GENOME_SPEC.items()
+        })
+
+    def mutate(self, rng: np.random.Generator) -> "Genome":
+        vals = {}
+        for k, val in self._asdict().items():
+            lo, hi = GENOME_SPEC[k]
+            span = hi - lo
+            delta = float(rng.normal(0.0, self.mutation_rate * span))
+            vals[k] = float(np.clip(val + delta, lo, hi))
+        return Genome(**vals)
+
+    def crossover(self, other: "Genome", rng: np.random.Generator) -> "Genome":
+        """Uniform crossover: each trait drawn independently from either parent,
+        then mutated using the mean of both parents' mutation rates.
+
+        This mixes good traits across lineages — an herbivore's high eat_rate
+        can combine with a carnivore's high sense_radius in a hybrid offspring.
+        """
+        avg_mut = (self.mutation_rate + other.mutation_rate) * 0.5
+        vals = {}
+        for k, val_self in self._asdict().items():
+            lo, hi = GENOME_SPEC[k]
+            # 50/50 draw from each parent per trait (uniform crossover)
+            base  = val_self if rng.random() < 0.5 else getattr(other, k)
+            span  = hi - lo
+            delta = float(rng.normal(0.0, avg_mut * span))
+            vals[k] = float(np.clip(base + delta, lo, hi))
+        return Genome(**vals)
+
+
+# ── Agent ──────────────────────────────────────────────────────────────────
+
+@dataclass
+class Agent:
+    pos:        np.ndarray   # shape (3,) int array — (z, y, x)
+    genome:     Genome
+    energy:     float
+    age:        int   = 0
+    lifespan:   int   = MAX_AGE    # ticks before forced senescence death
+    id:         int   = field(default_factory=_new_id)
+    parent_ids: tuple = ()         # Stage 7 kin: tuple of parent agent IDs
+    _mem:       dict  = field(default_factory=dict)  # Stage 7 memory: voxel→remembered Ψ
+    clade_id:   int   = 0          # Stage 8 phylo: ID of this agent's founding ancestor
+    name:           str = ""       # generated at birth: "{clade_prefix}-{role}-{index}"
+    offspring_count: int = 0       # total children produced (both sexual and asexual)
+    generation:      int = 0       # 0 = founder; each reproduction step +1
+    role:            str = ""      # cached at birth: Hunter/Builder/Kin/Grazer/Sage/Scout/Rover
+
+
+# ── AgentLayer ─────────────────────────────────────────────────────────────
+
+class AgentLayer:
+    """Manages the full agent population and couples it to the Ψ field."""
+
+    def __init__(
+        self,
+        grid_shape: tuple[int, int, int],
+        n_initial: int = 30,
+        seed: int | None = None,
+    ) -> None:
+        self.shape = grid_shape
+        self.rng   = np.random.default_rng(seed)
+        self.agents: list[Agent] = []
+        # These dicts must exist before _spawn_initial populates them
+        self._lineage:          dict[int, tuple] = {}
+        self._clade_biases:     dict[int, float] = {}
+        self._clade_birth_count: dict[int, int]  = {}   # per-clade birth counter for naming
+        self._spawn_initial(n_initial)
+
+        # Per-tick stats (reset each step)
+        self.births_this_tick  = 0
+        self.deaths_this_tick  = 0
+        self.total_births      = 0
+        self.total_deaths      = 0
+        self.max_population    = n_initial
+        self.max_age_reached   = 0
+
+        # History for trend tracking
+        self._pop_history:    list[int]   = []
+        self._energy_history: list[float] = []
+
+        # Species and ecology tracking
+        self._prev_population:    int        = n_initial
+        self._species_count:      int        = 0  # 0 = not yet computed
+        self._monoculture_streak: int        = 0
+        self._pending_events:     list[dict] = []
+        self._elite_buffer: list[tuple[float, Genome]] = []  # (energy, genome) hall-of-fame
+
+        # Trophic tracking (Stage 3)
+        self._predator_count:       int   = 0
+        self._herbivore_count:      int   = 0
+        self._prev_herbivore_count: int   = 0
+        self._prev_pred_dominant:   bool  = False
+        # Spatial coevolution (Stage 4)
+        self._trophic_separation:   float = 0.0
+        # Stage 5 — bidirectional coupling stats
+        self.age_deaths_total:      int   = 0   # deaths from senescence
+        self.entropy_deaths_total:  int   = 0   # deaths from entropy stress
+        self._age_deaths_tick:      int   = 0
+        self._entropy_deaths_tick:  int   = 0
+        # Stage 6 — sexual reproduction tracking
+        self.sexual_births_total:   int   = 0
+        self.asexual_births_total:  int   = 0
+        self._mated_ids:    set[int]      = set()  # agents that already mated this tick
+        # Stage 7 — kin selection (lineage dict created above before _spawn_initial)
+        self._kin_energy_total:     float = 0.0
+        self._stranger_energy_total:float = 0.0
+        # Stage 8 — clade / phylogenetic tracking (_clade_biases created above)
+        self._clade_history: list[dict[int, int]]   = []   # per-tick {clade_id: count}
+
+    # ── initialisation ──────────────────────────────────────────────────
+
+    def _spawn_initial(self, n: int) -> None:
+        sz = np.array(self.shape)
+        for _ in range(n):
+            pos    = self.rng.integers(0, sz)
+            genome = Genome.random(self.rng)
+            agent  = Agent(pos=pos, genome=genome, energy=INITIAL_ENERGY)
+            agent.lifespan = self._draw_lifespan(genome)
+            agent.clade_id = agent.id
+            self._clade_biases[agent.id] = genome.predator_bias
+            self._clade_birth_count[agent.clade_id] = (
+                self._clade_birth_count.get(agent.clade_id, 0) + 1
+            )
+            agent.name = _generate_agent_name(
+                genome, agent.clade_id, self._clade_birth_count[agent.clade_id]
+            )
+            agent.role = _role_suffix(genome)
+            self.agents.append(agent)
+            self._lineage[agent.id] = ()
+
+    def _draw_lifespan(self, genome: Genome) -> int:
+        """Lifespan scales slightly with sense_radius (better senses → longer life)."""
+        lo, hi = GENOME_SPEC["sense_radius"]
+        sense_norm = (genome.sense_radius - lo) / max(hi - lo, 1e-9)
+        base   = int(MAX_AGE * (1.0 + AGE_LIFESPAN_GENOME * sense_norm))
+        jitter = int(self.rng.integers(-MAX_AGE_JITTER, MAX_AGE_JITTER + 1))
+        return max(50, base + jitter)
+
+    # ── main tick ───────────────────────────────────────────────────────
+
+    def step(
+        self,
+        psi: np.ndarray,
+        t: int,
+        *,
+        sig: "np.ndarray | None" = None,
+        season_factor: float = 1.0,
+    ) -> None:
+        """Run one agent tick. Modifies psi (and optionally sig) in-place.
+
+        sig          — chemical signal field (same shape as psi); positive=food,
+                       negative=danger.  None → signaling disabled.
+        season_factor — productivity scalar from engine seasonal cycle (1.0=normal).
+        """
+        self.births_this_tick    = 0
+        self.deaths_this_tick    = 0
+        self._age_deaths_tick    = 0
+        self._entropy_deaths_tick = 0
+        self._mated_ids.clear()
+
+        # Stage 7 — decay spatial memory for all agents
+        for agent in self.agents:
+            agent._mem = {
+                k: v * MEMORY_DECAY
+                for k, v in agent._mem.items()
+                if v * MEMORY_DECAY >= MEMORY_MIN_VAL
+            }
+
+        newborns: list[Agent] = []
+        alive:    list[Agent] = []
+
+        # Snapshot how many slots are still open this tick
+        pop_start   = len(self.agents)
+        birth_slots = max(0, MAX_POPULATION - pop_start)
+
+        # Shuffle so no agent has consistent positional advantage
+        order = self.rng.permutation(pop_start)
+
+        # Spatial snapshot for flee/chase and density accounting
+        _snap: dict[tuple, list[Agent]] = {}
+        for a in self.agents:
+            k = tuple(a.pos.tolist())
+            _snap.setdefault(k, []).append(a)
+
+        # Density map for Stage 5 grazing pressure (populated during loop)
+        _density: dict[tuple, int] = {}
+
+        for idx in order:
+            agent = self.agents[idx]
+            agent.age += 1
+
+            # 0. Age-based death — each agent has a genome-influenced lifespan
+            if agent.age >= agent.lifespan:
+                self.deaths_this_tick  += 1
+                self._age_deaths_tick  += 1
+                self.age_deaths_total  += 1
+                self.max_age_reached = max(self.max_age_reached, agent.age)
+                z, y, x = agent.pos
+                psi[z, y, x] = min(1.0, psi[z, y, x] + agent.energy * CORPSE_RETURN)
+                self._lineage.pop(agent.id, None)
+                birth_slots += 1
+                continue
+
+            # 1. Move (field gradient + flee/chase + memory + chemical signal)
+            self._move(agent, psi, _snap, sig)
+
+            # 2. Eat from field — carnivores pay an efficiency penalty
+            #    season_factor scales productivity (>1 = summer boom, <1 = winter)
+            z, y, x = agent.pos
+            available       = max(0.0, psi[z, y, x] - STARVATION_FLOOR)
+            field_eff       = 1.0 - PREDATION_FIELD_PENALTY * agent.genome.predator_bias
+            eaten           = min(available, agent.genome.eat_rate * field_eff * season_factor)
+            psi[z, y, x]   -= eaten
+            agent.energy   += eaten
+
+            # Stage 7 — update spatial memory EMA for current voxel
+            vk   = (int(agent.pos[0]), int(agent.pos[1]), int(agent.pos[2]))
+            prev = agent._mem.get(vk, 0.0)
+            agent._mem[vk] = prev + MEMORY_ALPHA * (float(psi[z, y, x]) - prev)
+            if len(agent._mem) > MEMORY_MAX_VOXELS:
+                worst = min(agent._mem, key=agent._mem.__getitem__)
+                del agent._mem[worst]
+
+            # Stage 8 — chemical signaling: emit food trail and danger signal
+            if sig is not None:
+                if eaten > 0 and agent.genome.signal_emit_rate > 0:
+                    sig[z, y, x] = min(
+                        1.0,
+                        sig[z, y, x] + agent.genome.signal_emit_rate * eaten * SIGNAL_FOOD_SCALE,
+                    )
+                if agent.genome.predator_bias < PREDATION_PREY_THRESHOLD:
+                    # Prey emits danger signal if a predator is co-located (from snap)
+                    snap_here = _snap.get(tuple(agent.pos.tolist()), [])
+                    if any(a.genome.predator_bias > PREDATOR_THRESHOLD
+                           for a in snap_here if a is not agent):
+                        sig[z, y, x] = max(
+                            -1.0,
+                            sig[z, y, x] - agent.genome.signal_emit_rate * SIGNAL_DANGER_SCALE,
+                        )
+
+            # Track occupancy for density grazing (post-move position)
+            key = tuple(agent.pos.tolist())
+            _density[key] = _density.get(key, 0) + 1
+
+            # 3. Metabolic cost + Stage 5 entropy stress
+            local_entropy = self._local_entropy(psi, agent.pos)
+            stress        = ENTROPY_STRESS_SCALE * local_entropy
+            agent.energy -= agent.genome.metabolic_cost + stress
+
+            # 3.5. Niche construction — surplus energy deposited back into field
+            if agent.genome.build_rate > 1e-4 and agent.energy > 0:
+                surplus = agent.energy - agent.genome.reproduce_at * NICHE_BUILD_SURPLUS_FRAC
+                if surplus > 0:
+                    deposit = min(
+                        agent.genome.build_rate * surplus,
+                        1.0 - psi[z, y, x],
+                    )
+                    if deposit > 0:
+                        psi[z, y, x] += deposit
+                        agent.energy  -= deposit
+
+            # 4. Death check (energy exhaustion or entropy stress)
+            if agent.energy <= 0:
+                self.deaths_this_tick += 1
+                if stress > agent.genome.metabolic_cost * 0.5:
+                    # Entropy stress was the dominant kill factor
+                    self._entropy_deaths_tick += 1
+                    self.entropy_deaths_total += 1
+                self.max_age_reached = max(self.max_age_reached, agent.age)
+                psi[z, y, x] = min(1.0, psi[z, y, x] - agent.energy * CORPSE_RETURN)
+                self._lineage.pop(agent.id, None)
+                birth_slots += 1
+                continue
+
+            # 5. Stage 5 niche pressure: local Ψ shifts reproduction threshold
+            local_psi = float(psi[z, y, x])
+            niche_factor = 1.0 + NICHE_STRESS_SCALE * (0.5 - local_psi)
+            effective_reproduce_at = agent.genome.reproduce_at * niche_factor
+
+            # 6. Reproduce (niche-adjusted threshold, sexual-first)
+            if agent.energy >= effective_reproduce_at and birth_slots > 0:
+                mate = self._find_mate(agent, _snap)
+                if mate is not None:
+                    # Sexual: crossover genome, both parents pay partial cost
+                    child_genome  = agent.genome.crossover(mate.genome, self.rng)
+                    cost          = REPRODUCTION_COST * SEXUAL_COST_FACTOR
+                    agent.energy -= cost
+                    mate.energy  -= cost
+                    self._mated_ids.add(agent.id)
+                    self._mated_ids.add(mate.id)
+                    self.sexual_births_total += 1
+                    child_parent_ids = (agent.id, mate.id)
+                else:
+                    # Asexual fallback: pure mutation, full cost
+                    child_genome  = agent.genome.mutate(self.rng)
+                    agent.energy -= REPRODUCTION_COST
+                    self.asexual_births_total += 1
+                    child_parent_ids = (agent.id,)
+                child_pos = self._child_position(agent.pos)
+                child     = Agent(pos=child_pos, genome=child_genome,
+                                  energy=INITIAL_ENERGY,
+                                  parent_ids=child_parent_ids,
+                                  clade_id=agent.clade_id)
+                child.lifespan = self._draw_lifespan(child_genome)
+                child.generation = agent.generation + 1
+                self._clade_birth_count[child.clade_id] = (
+                    self._clade_birth_count.get(child.clade_id, 0) + 1
+                )
+                child.name = _generate_agent_name(
+                    child_genome, child.clade_id, self._clade_birth_count[child.clade_id]
+                )
+                child.role = _role_suffix(child_genome)
+                agent.offspring_count += 1
+                if mate is not None:
+                    mate.offspring_count += 1
+                self._lineage[child.id] = child_parent_ids
+                newborns.append(child)
+                self.births_this_tick += 1
+                birth_slots -= 1
+
+            alive.append(agent)
+
+        # Stage 5 — density grazing: crowded voxels deplete faster than CA restores
+        for pos_key, count in _density.items():
+            excess = count - DENSITY_PRESSURE_THRESH
+            if excess > 0:
+                z2, y2, x2 = pos_key
+                depletion = DENSITY_GRAZING_RATE * excess
+                psi[z2, y2, x2] = max(0.0, psi[z2, y2, x2] - depletion)
+
+        # Emit events for Stage 5 dynamics
+        if self._age_deaths_tick >= 5:
+            self._pending_events.append({
+                "kind": "UNEXPECTED",
+                "description": (
+                    f"senescence wave: {self._age_deaths_tick} agents "
+                    f"died of age at t={t}"
+                ),
+                "payload": {"age_deaths": self._age_deaths_tick, "t": t},
+            })
+        if self._entropy_deaths_tick >= ENTROPY_DEATH_WAVE_THRESH:
+            self._pending_events.append({
+                "kind": "UNEXPECTED",
+                "description": (
+                    f"entropy death wave: {self._entropy_deaths_tick} agents "
+                    f"killed by field chaos at t={t}"
+                ),
+                "payload": {"entropy_deaths": self._entropy_deaths_tick, "t": t},
+            })
+
+        # 6. Altruism — share surplus energy among spatial neighbours
+        self._apply_altruism(alive)
+
+        # 7. Predation — carnivores steal energy from co-located prey
+        self._apply_predation(alive)
+
+        # 7.5. Second death pass — predation casualties return energy to field
+        survivors: list[Agent] = []
+        for a in alive:
+            if a.energy <= 0:
+                self.deaths_this_tick += 1
+                self.max_age_reached = max(self.max_age_reached, a.age)
+                z2, y2, x2 = a.pos
+                psi[z2, y2, x2] = min(
+                    1.0, psi[z2, y2, x2] + abs(a.energy) * CORPSE_RETURN
+                )
+                self._lineage.pop(a.id, None)
+                birth_slots += 1
+            else:
+                survivors.append(a)
+        alive = survivors
+
+        self.agents = alive + newborns
+
+        # Reproductive monopoly: one clade dominating births this tick
+        if len(newborns) >= MIN_BIRTHS_FOR_MONOPOLY:
+            clade_births: dict[int, int] = {}
+            for child in newborns:
+                clade_births[child.clade_id] = clade_births.get(child.clade_id, 0) + 1
+            top_id, top_n = max(clade_births.items(), key=lambda x: x[1])
+            if top_n / len(newborns) >= MONOPOLY_BIRTH_FRAC:
+                self._pending_events.append({
+                    "kind": "UNEXPECTED",
+                    "description": (
+                        f"breeding monopoly: clade #{top_id} produced "
+                        f"{top_n}/{len(newborns)} births "
+                        f"({top_n/len(newborns):.0%}) at t={t}"
+                    ),
+                    "payload": {
+                        "clade_id": top_id, "births": top_n,
+                        "total_births": len(newborns), "t": t,
+                    },
+                })
+
+        self._update_elite_buffer(self.agents)
+        self.total_births += self.births_this_tick
+        self.total_deaths += self.deaths_this_tick
+        self.max_population = max(self.max_population, len(self.agents))
+
+        # Stage 8 — clade snapshot for phylo panel
+        clade_counts: dict[int, int] = {}
+        for a in self.agents:
+            clade_counts[a.clade_id] = clade_counts.get(a.clade_id, 0) + 1
+        self._clade_history.append(clade_counts)
+        if len(self._clade_history) > 500:
+            self._clade_history = self._clade_history[-250:]
+
+        self._pop_history.append(len(self.agents))
+        mean_e = float(np.mean([a.energy for a in self.agents])) if self.agents else 0.0
+        self._energy_history.append(mean_e)
+
+        # Keep history bounded
+        if len(self._pop_history) > 200:
+            self._pop_history    = self._pop_history[-100:]
+            self._energy_history = self._energy_history[-100:]
+
+        # ── Ecology event detection ─────────────────────────────────────────
+        cur_pop = len(self.agents)
+        if self._prev_population >= MIN_EVENT_POPULATION:
+            delta_frac = (cur_pop - self._prev_population) / max(self._prev_population, 1)
+            if delta_frac >= BLOOM_THRESHOLD:
+                self._pending_events.append({
+                    "kind": "NEW",
+                    "description": (
+                        f"agent bloom: pop {self._prev_population}→{cur_pop} "
+                        f"(+{delta_frac:.0%})"
+                    ),
+                    "payload": {"prev": self._prev_population, "cur": cur_pop},
+                })
+            elif delta_frac <= -CRASH_THRESHOLD:
+                self._pending_events.append({
+                    "kind": "UNEXPECTED",
+                    "description": (
+                        f"agent crash: pop {self._prev_population}→{cur_pop} "
+                        f"({delta_frac:.0%})"
+                    ),
+                    "payload": {"prev": self._prev_population, "cur": cur_pop},
+                })
+        if cur_pop == 0:
+            if self._elite_buffer:
+                sz = np.array(self.shape)
+                for _, genome in self._elite_buffer:
+                    child = genome.mutate(self.rng)
+                    pos   = self.rng.integers(0, sz)
+                    agent = Agent(pos=pos, genome=child, energy=INITIAL_ENERGY)
+                    agent.lifespan = self._draw_lifespan(child)
+                    agent.clade_id = agent.id
+                    self._clade_biases[agent.id] = child.predator_bias
+                    self._clade_birth_count[agent.clade_id] = (
+                        self._clade_birth_count.get(agent.clade_id, 0) + 1
+                    )
+                    agent.name = _generate_agent_name(
+                        child, agent.clade_id, self._clade_birth_count[agent.clade_id]
+                    )
+                    agent.role = _role_suffix(child)
+                    self._lineage[agent.id] = ()
+                    self.agents.append(agent)
+                self._pending_events.append({
+                    "kind": "IRREDUCIBLE",
+                    "description": (
+                        f"extinction rescued: {len(self._elite_buffer)} elite "
+                        f"survivors reseeded at t={t}"
+                    ),
+                    "payload": {"t": t, "rescued": len(self._elite_buffer)},
+                })
+            else:
+                self._pending_events.append({
+                    "kind": "IRREDUCIBLE",
+                    "description": f"agent extinction at t={t}",
+                    "payload": {"t": t},
+                })
+        self._prev_population = cur_pop
+
+        # Species tracking (every SPECIES_TRACK_INTERVAL ticks)
+        if t % SPECIES_TRACK_INTERVAL == 0 and self.agents:
+            n_spp, _ = self._compute_species()
+            prev_spp  = self._species_count
+            self._species_count = n_spp
+            if n_spp > prev_spp > 0:
+                self._pending_events.append({
+                    "kind": "NEW",
+                    "description": f"speciation: {prev_spp}→{n_spp} species at t={t}",
+                    "payload": {"prev_species": prev_spp, "cur_species": n_spp},
+                })
+            if n_spp == 1:
+                self._monoculture_streak += SPECIES_TRACK_INTERVAL
+                if (self._monoculture_streak >= MONOCULTURE_STREAK_TICKS
+                        and self._monoculture_streak - SPECIES_TRACK_INTERVAL
+                        < MONOCULTURE_STREAK_TICKS):
+                    self._pending_events.append({
+                        "kind": "UNEXPECTED",
+                        "description": (
+                            f"monoculture: single species for "
+                            f"{self._monoculture_streak}+ ticks"
+                        ),
+                        "payload": {
+                            "species_count": 1,
+                            "streak": self._monoculture_streak,
+                        },
+                    })
+            else:
+                self._monoculture_streak = 0
+
+        # Trophic tracking — count predators vs herbivores, emit events
+        predators  = sum(
+            1 for a in self.agents if a.genome.predator_bias > PREDATOR_THRESHOLD
+        )
+        herbivores = len(self.agents) - predators
+        self._predator_count  = predators
+        self._herbivore_count = herbivores
+
+        if (self._prev_herbivore_count >= MIN_EVENT_POPULATION and herbivores > 0):
+            herb_delta = (
+                (herbivores - self._prev_herbivore_count)
+                / self._prev_herbivore_count
+            )
+            if herb_delta <= -TROPHIC_CRASH_FRAC:
+                self._pending_events.append({
+                    "kind": "UNEXPECTED",
+                    "description": (
+                        f"prey collapse: herbivores "
+                        f"{self._prev_herbivore_count}→{herbivores} "
+                        f"({herb_delta:.0%})"
+                    ),
+                    "payload": {
+                        "prev_herb": self._prev_herbivore_count,
+                        "cur_herb":  herbivores,
+                    },
+                })
+        if len(self.agents) > 0:
+            pred_frac = predators / len(self.agents)
+            if pred_frac > TROPHIC_PREDATOR_FRAC and not self._prev_pred_dominant:
+                self._pending_events.append({
+                    "kind": "NEW",
+                    "description": (
+                        f"predator bloom: {pred_frac:.0%} of pop at t={t}"
+                    ),
+                    "payload": {"predator_frac": pred_frac, "t": t},
+                })
+            self._prev_pred_dominant = (pred_frac > TROPHIC_PREDATOR_FRAC)
+        self._prev_herbivore_count = herbivores
+
+        # Spatial segregation signal — check if flee/chase has separated trophic levels
+        # (every SPECIES_TRACK_INTERVAL ticks to avoid per-tick cost)
+        if t % SPECIES_TRACK_INTERVAL == 0 and predators > 0 and herbivores > 0:
+            pred_positions  = np.array([a.pos for a in self.agents
+                                        if a.genome.predator_bias > PREDATOR_THRESHOLD])
+            herb_positions  = np.array([a.pos for a in self.agents
+                                        if a.genome.predator_bias < PREDATION_PREY_THRESHOLD])
+            if len(pred_positions) > 0 and len(herb_positions) > 0:
+                pred_centroid = pred_positions.mean(axis=0)
+                herb_centroid = herb_positions.mean(axis=0)
+                sep = float(np.linalg.norm(pred_centroid - herb_centroid))
+                self._trophic_separation = sep
+                if sep > self.shape[0] * 0.35:
+                    # Predators and prey have spatially diverged
+                    self._pending_events.append({
+                        "kind": "IRREDUCIBLE",
+                        "description": (
+                            f"trophic separation: pred/prey centroid dist "
+                            f"{sep:.1f} voxels at t={t}"
+                        ),
+                        "payload": {"separation": sep, "t": t},
+                    })
+
+    # ── movement ────────────────────────────────────────────────────────
+
+    def _move(
+        self,
+        agent: Agent,
+        psi: np.ndarray,
+        snap: dict[tuple, list["Agent"]] | None = None,
+        sig: "np.ndarray | None" = None,
+    ) -> None:
+        """Move agent one voxel toward the best scoring candidate.
+
+        Score = field_gradient (move_bias × Ψ)
+              + social_gradient (flee predators / chase prey)
+              + memory_gradient (remembered Ψ values × memory_weight)
+              + signal_gradient (chemical signal × signal_sensitivity)
+        """
+        radius = max(1, int(round(agent.genome.sense_radius)))
+        sz     = np.array(self.shape)
+
+        # Random walk (exploration noise)
+        if float(self.rng.random()) < MOVE_NOISE:
+            delta     = self.rng.integers(-1, 2, size=3)
+            agent.pos = (agent.pos + delta) % sz
+            return
+
+        is_prey     = agent.genome.predator_bias < PREDATION_PREY_THRESHOLD
+        is_predator = agent.genome.predator_bias > PREDATOR_THRESHOLD
+        social_scale = agent.genome.sense_radius / 3.0  # normalise to [0.33, 1.0]
+
+        best_pos   = agent.pos.copy()
+        best_score = -float("inf")
+        offsets    = self.rng.integers(-radius, radius + 1, size=(12, 3))
+
+        for off in offsets:
+            if np.all(off == 0):
+                continue
+            cand  = (agent.pos + off) % sz
+            val   = float(psi[cand[0], cand[1], cand[2]])
+
+            # Field gradient component
+            score = val * agent.genome.move_bias
+
+            # Social gradient component (flee / chase)
+            if snap is not None and (is_prey or is_predator):
+                key       = tuple(cand.tolist())
+                neighbors = snap.get(key, [])
+                if is_prey:
+                    # Prey flee from predators in candidate voxel
+                    pred_ct = sum(
+                        1 for a in neighbors
+                        if a is not agent and a.genome.predator_bias > PREDATOR_THRESHOLD
+                    )
+                    score -= pred_ct * FLEE_WEIGHT * social_scale
+                else:
+                    # Predator chases prey in candidate voxel
+                    prey_ct = sum(
+                        1 for a in neighbors
+                        if a is not agent and a.genome.predator_bias < PREDATION_PREY_THRESHOLD
+                    )
+                    score += prey_ct * HUNT_WEIGHT * agent.genome.predator_bias * social_scale
+
+            # Stage 7 — spatial memory bonus
+            cand_key = (int(cand[0]), int(cand[1]), int(cand[2]))
+            score += agent._mem.get(cand_key, 0.0) * agent.genome.memory_weight
+
+            # Stage 8 — chemical signal sensing (+food, -danger)
+            if sig is not None and agent.genome.signal_sensitivity > 0:
+                score += float(sig[cand[0], cand[1], cand[2]]) * agent.genome.signal_sensitivity
+
+            if score > best_score:
+                best_score = score
+                best_pos   = cand
+
+        agent.pos = best_pos
+
+    # ── field coupling helpers ──────────────────────────────────────────
+
+    def _update_elite_buffer(self, agents: list[Agent]) -> None:
+        """Roll the ELITE_SURVIVORS hall-of-fame: keep the highest-energy genomes seen."""
+        for a in agents:
+            self._elite_buffer.append((a.energy, a.genome))
+        self._elite_buffer.sort(key=lambda x: -x[0])
+        self._elite_buffer = self._elite_buffer[:ELITE_SURVIVORS]
+
+    def _local_entropy(self, psi: np.ndarray, pos: np.ndarray) -> float:
+        """Standard deviation of Ψ in a cubic neighborhood — proxy for local chaos."""
+        sz = psi.shape
+        r  = ENTROPY_STRESS_RADIUS
+        vals: list[float] = []
+        for dz in range(-r, r + 1):
+            for dy in range(-r, r + 1):
+                for dx in range(-r, r + 1):
+                    z2 = (pos[0] + dz) % sz[0]
+                    y2 = (pos[1] + dy) % sz[1]
+                    x2 = (pos[2] + dx) % sz[2]
+                    vals.append(float(psi[z2, y2, x2]))
+        return float(np.std(vals))
+
+    def _find_mate(
+        self,
+        agent: Agent,
+        snap: dict[tuple, list["Agent"]],
+    ) -> "Agent | None":
+        """Find the highest-energy compatible mate within MATING_SEARCH_RADIUS.
+
+        Compatibility: |predator_bias_A - predator_bias_B| < MATING_COMPAT_BIAS.
+        This creates partial reproductive isolation along the trophic axis —
+        pure herbivores and pure carnivores can't hybridise, but mid-range
+        agents bridge both niches and act as genetic highways between them.
+
+        The mate must not have already mated this tick (prevents double-use).
+        The agent itself is also excluded.
+        """
+        if agent.id in self._mated_ids:
+            return None   # this agent already mated as someone else's mate
+
+        sz     = np.array(self.shape)
+        r      = MATING_SEARCH_RADIUS
+        bias_a = agent.genome.predator_bias
+        best: Agent | None = None
+        best_e = -float("inf")
+
+        for dz in range(-r, r + 1):
+            for dy in range(-r, r + 1):
+                for dx in range(-r, r + 1):
+                    p   = (agent.pos + np.array([dz, dy, dx])) % sz
+                    key = tuple(p.tolist())
+                    for candidate in snap.get(key, []):
+                        if (candidate.id == agent.id
+                                or candidate.id in self._mated_ids
+                                or candidate.energy <= 0):
+                            continue
+                        if abs(candidate.genome.predator_bias - bias_a) > MATING_COMPAT_BIAS:
+                            continue
+                        if candidate.energy > best_e:
+                            best_e = candidate.energy
+                            best   = candidate
+        return best
+
+    # ── reproduction helper ─────────────────────────────────────────────
+
+    def _child_position(self, parent_pos: np.ndarray) -> np.ndarray:
+        """Place offspring adjacent to parent (toroidal)."""
+        sz    = np.array(self.shape)
+        delta = self.rng.integers(-1, 2, size=3)
+        return (parent_pos + delta) % sz
+
+    # ── kin selection helpers (Stage 7) ────────────────────────────────
+
+    def _ancestors_at_depth(self, agent_id: int, max_depth: int) -> dict[int, float]:
+        """BFS returning {ancestor_id: relatedness_contribution}.
+
+        Each generation halves the contribution (r = 0.5 per step).
+        An agent's full siblings share 0.5 × 0.5 = 0.25 via each shared parent.
+        """
+        result: dict[int, float] = {}
+        frontier: dict[int, float] = {agent_id: 1.0}
+        for _ in range(max_depth):
+            next_frontier: dict[int, float] = {}
+            for aid, contrib in frontier.items():
+                for pid in self._lineage.get(aid, ()):
+                    share = contrib * 0.5
+                    result[pid] = result.get(pid, 0.0) + share
+                    next_frontier[pid] = next_frontier.get(pid, 0.0) + share
+            frontier = next_frontier
+            if not frontier:
+                break
+        return result
+
+    def _compute_relatedness(self, id_a: int, id_b: int) -> float:
+        """Estimate coefficient of relatedness between two agents via shared ancestors."""
+        anc_a = self._ancestors_at_depth(id_a, KIN_MAX_DEPTH)
+        anc_b = self._ancestors_at_depth(id_b, KIN_MAX_DEPTH)
+        shared = set(anc_a) & set(anc_b)
+        return sum(anc_a[k] * anc_b[k] for k in shared)
+
+    # ── altruism ────────────────────────────────────────────────────────
+
+    def _apply_altruism(self, agents: list[Agent]) -> None:
+        """Stage 7 kin-weighted altruism: closer relatives receive larger shares.
+
+        Hamilton's rule (r × benefit > cost) stabilises altruism when recipients
+        are kin.  Strangers still receive KIN_MIN_SHARE weight so gene flow isn't
+        entirely cut off between unrelated clusters.
+        """
+        if not agents:
+            return
+        pos_map: dict[tuple, list[int]] = {}
+        for i, a in enumerate(agents):
+            key = tuple(a.pos.tolist())
+            pos_map.setdefault(key, []).append(i)
+
+        sz = np.array(self.shape)
+        for i, donor in enumerate(agents):
+            if donor.genome.altruism < 0.01:
+                continue
+            surplus = donor.energy - donor.genome.reproduce_at * 0.5
+            if surplus <= 0:
+                continue
+            gift = donor.genome.altruism * surplus
+
+            neighbour_idxs: list[int] = []
+            for dz in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        if dz == dy == dx == 0:
+                            continue
+                        npos = tuple(((donor.pos + np.array([dz, dy, dx])) % sz).tolist())
+                        neighbour_idxs.extend(pos_map.get(npos, []))
+            if not neighbour_idxs:
+                continue
+
+            weights: list[float] = []
+            for j in neighbour_idxs:
+                r = self._compute_relatedness(donor.id, agents[j].id)
+                weights.append(max(KIN_MIN_SHARE, r))
+            total_w = sum(weights)
+
+            donor.energy -= gift
+            for j, w in zip(neighbour_idxs, weights):
+                share = gift * (w / total_w)
+                agents[j].energy += share
+                if w > KIN_MIN_SHARE:
+                    self._kin_energy_total += share
+                else:
+                    self._stranger_energy_total += share
+
+    # ── predation ───────────────────────────────────────────────────────
+
+    def _apply_predation(self, agents: list[Agent]) -> None:
+        """Active carnivores steal energy from co-located prey.
+
+        A predator (predator_bias > PREDATOR_THRESHOLD) attacks one random
+        prey in the same voxel.  Prey with predator_bias ≥
+        PREDATION_PREY_THRESHOLD are too dangerous to attack.  Energy
+        stolen is proportional to predator_bias; prey may drop below zero
+        and are culled in the second death pass in step().
+        """
+        if not agents:
+            return
+        pos_map: dict[tuple, list[int]] = {}
+        for i, a in enumerate(agents):
+            key = tuple(a.pos.tolist())
+            pos_map.setdefault(key, []).append(i)
+
+        for i, predator in enumerate(agents):
+            if predator.genome.predator_bias <= PREDATOR_THRESHOLD:
+                continue
+            key         = tuple(predator.pos.tolist())
+            prey_idxs   = [
+                j for j in pos_map.get(key, [])
+                if j != i
+                and agents[j].genome.predator_bias < PREDATION_PREY_THRESHOLD
+            ]
+            if not prey_idxs:
+                continue
+            j      = int(self.rng.choice(prey_idxs))
+            prey   = agents[j]
+            stolen = min(prey.energy, PREDATION_RATE * predator.genome.predator_bias)
+            prey.energy      -= stolen
+            predator.energy  += stolen
+
+    # ── species tracking ────────────────────────────────────────────────
+
+    def _compute_species(self) -> tuple[int, list[int]]:
+        """Greedy genome clustering in normalized 7D space. O(n·s) for s species."""
+        if not self.agents:
+            return 0, []
+        keys   = list(GENOME_SPEC.keys())
+        lo_his = list(GENOME_SPEC.values())
+
+        centroids: list[np.ndarray] = []
+        counts: list[int]           = []
+
+        for agent in self.agents:
+            vec = np.array([
+                (getattr(agent.genome, k) - lo) / max(hi - lo, 1e-9)
+                for k, (lo, hi) in zip(keys, lo_his)
+            ])
+            best_dist, best_i = float("inf"), -1
+            for i, c in enumerate(centroids):
+                d = float(np.linalg.norm(vec - c))
+                if d < best_dist:
+                    best_dist, best_i = d, i
+            if best_dist < SPECIES_THRESHOLD:
+                n = counts[best_i]
+                centroids[best_i] = (centroids[best_i] * n + vec) / (n + 1)
+                counts[best_i] += 1
+            else:
+                centroids.append(vec.copy())
+                counts.append(1)
+
+        return len(centroids), counts
+
+    def flush_events(self) -> list[dict]:
+        """Return and clear pending agent events. Called by engine each tick."""
+        evs = list(self._pending_events)
+        self._pending_events.clear()
+        return evs
+
+    @property
+    def monoculture_pressure(self) -> float:
+        """0.0 = diverse, 1.0 = severe monoculture (triggers AI field disruption)."""
+        if self._monoculture_streak == 0:
+            return 0.0
+        return min(1.0, self._monoculture_streak / (MONOCULTURE_STREAK_TICKS * 2))
+
+    # ── stats / reporting ───────────────────────────────────────────────
+
+    @property
+    def population(self) -> int:
+        return len(self.agents)
+
+    def genome_diversity(self) -> dict[str, float]:
+        """Return std-dev of each genome parameter across the population."""
+        if len(self.agents) < 2:
+            return {k: 0.0 for k in GENOME_SPEC}
+        keys = list(GENOME_SPEC)
+        mat  = np.array([[getattr(a.genome, k) for k in keys] for a in self.agents])
+        return {k: float(mat[:, i].std()) for i, k in enumerate(keys)}
+
+    def dominant_genome(self) -> Genome | None:
+        """Return the genome of the most energetic agent (rough proxy for fitness)."""
+        if not self.agents:
+            return None
+        return max(self.agents, key=lambda a: a.energy).genome
+
+    def population_trend(self) -> float:
+        """Linear slope of population over last 50 ticks (positive = growing)."""
+        h = self._pop_history[-50:]
+        if len(h) < 5:
+            return 0.0
+        x = np.arange(len(h), dtype=float)
+        return float(np.polyfit(x, h, 1)[0])
+
+    def summary_line(self, t: int) -> str:
+        div  = self.genome_diversity()
+        mean_div = float(np.mean(list(div.values())))
+        mean_e   = (
+            float(np.mean([a.energy for a in self.agents]))
+            if self.agents else 0.0
+        )
+        trend = self.population_trend()
+        trend_sym = "^" if trend > 0.1 else ("v" if trend < -0.1 else "~")
+        dom  = self.dominant_genome()
+        dom_str = (
+            f"  best[eat={dom.eat_rate:.2f} bias={dom.move_bias:+.2f} "
+            f"pred={dom.predator_bias:.2f} bld={dom.build_rate:.3f} "
+            f"alt={dom.altruism:.2f} mut={dom.mutation_rate:.2f} "
+            f"mem={dom.memory_weight:.2f}]"
+            if dom else ""
+        )
+        trophic = (
+            f"  H={self._herbivore_count}/P={self._predator_count}"
+            if self._predator_count + self._herbivore_count > 0 else ""
+        )
+        n_clades = len(set(a.clade_id for a in self.agents)) if self.agents else 0
+        return (
+            f"[agents] t={t:4d}  pop={self.population:3d}{trend_sym}"
+            f"  born={self.births_this_tick}"
+            f"(sx={self.sexual_births_total} as={self.asexual_births_total})"
+            f"  died={self.deaths_this_tick}"
+            f"  energy={mean_e:.3f}  diversity={mean_div:.3f}"
+            f"  spp={self._species_count}  clades={n_clades}"
+            + trophic + dom_str
+        )
+
+    def full_report(self) -> str:
+        entr_pct = (
+            f"{100*self.entropy_deaths_total/max(self.total_deaths,1):.0f}%"
+            if self.total_deaths > 0 else "0%"
+        )
+        age_pct = (
+            f"{100*self.age_deaths_total/max(self.total_deaths,1):.0f}%"
+            if self.total_deaths > 0 else "0%"
+        )
+        avg_lifespan = (
+            float(np.mean([a.lifespan for a in self.agents]))
+            if self.agents else 0.0
+        )
+        total_b = self.sexual_births_total + self.asexual_births_total
+        sex_pct = f"{100*self.sexual_births_total//max(total_b,1)}%" if total_b else "0%"
+        ase_pct = f"{100*self.asexual_births_total//max(total_b,1)}%" if total_b else "0%"
+        lines = [
+            "AgentLayer report:",
+            f"  population    : {self.population}  (peak: {self.max_population})",
+            f"  total births  : {self.total_births}"
+            f"  (sexual={sex_pct}  asexual={ase_pct})",
+            f"  total deaths  : {self.total_deaths}"
+            f"  (senescence={age_pct}  entropy={entr_pct})",
+            f"  max age reached: {self.max_age_reached}",
+            f"  avg lifespan  : {avg_lifespan:.0f} ticks",
+            f"  pop trend     : {self.population_trend():+.2f} agents/tick",
+            f"  species (est.): {self._species_count}",
+            f"  monoculture   : {self._monoculture_streak} consecutive ticks",
+            f"  trophic       : {self._herbivore_count} herbivores  "
+            f"{self._predator_count} carnivores  "
+            f"separation={self._trophic_separation:.1f}vx",
+        ]
+        avg_mem = float(np.mean([len(a._mem) for a in self.agents])) if self.agents else 0.0
+        lines.append(f"  avg memory slots used : {avg_mem:.1f} / {MEMORY_MAX_VOXELS}")
+        n_clades = len(set(a.clade_id for a in self.agents)) if self.agents else 0
+        top_clades = sorted(
+            [(cid, cnt) for cid, cnt in (
+                self._clade_history[-1].items() if self._clade_history else {}
+            )],
+            key=lambda x: -x[1],
+        )[:5]
+        clade_str = "  ".join(
+            f"#{cid}({self._clade_biases.get(cid,0):.2f})={cnt}"
+            for cid, cnt in top_clades
+        )
+        lines.append(f"  living clades         : {n_clades}  top5=[{clade_str}]")
+        kin_tot = self._kin_energy_total
+        str_tot = self._stranger_energy_total
+        kin_pct = 100.0 * kin_tot / max(kin_tot + str_tot, 1e-9)
+        lines.append(
+            f"  kin-directed altruism : {kin_pct:.1f}%  "
+            f"(kin={kin_tot:.1f}  stranger={str_tot:.1f})"
+        )
+        div = self.genome_diversity()
+        lines.append("  genome diversity (std-dev across population):")
+        for k, v in div.items():
+            lo, hi = GENOME_SPEC[k]
+            bar = int(20 * v / (hi - lo))
+            lines.append(f"    {k:20s}: {v:.4f}  {'#' * bar}")
+        dom = self.dominant_genome()
+        if dom:
+            lines.append("  dominant genome (most energetic agent):")
+            for k in GENOME_SPEC:
+                lo, hi = GENOME_SPEC[k]
+                val = getattr(dom, k)
+                frac = (val - lo) / (hi - lo)
+                bar = int(12 * frac)
+                lines.append(f"    {k:20s}: {val:.4f}  {'#' * bar}")
+        return "\n".join(lines)

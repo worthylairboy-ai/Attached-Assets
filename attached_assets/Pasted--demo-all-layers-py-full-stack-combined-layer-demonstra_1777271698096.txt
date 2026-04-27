@@ -1,0 +1,882 @@
+"""demo_all_layers.py — full-stack combined-layer demonstration.
+
+Runs Yunabi with every analysis layer active and renders:
+  1. Live ASCII mid-Z slice every tick (terminal)
+  2. Fitness sparkline (rolling 20-tick bar)
+  3. Phase / pressure / mode annotations
+  4. End-of-run matplotlib 4-panel + 3D stack view
+  5. Full attribution report (EMA credit, CF credit, Shapley modifiers,
+     regime-segmented ledger, disagreement flags, attribution event log)
+
+Run:
+    python demo_all_layers.py
+    python demo_all_layers.py --steps 120 --size 16 --no-viz
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")   # type: ignore[attr-defined]
+    sys.stderr.reconfigure(encoding="utf-8")   # type: ignore[attr-defined]
+except Exception:
+    pass
+
+import numpy as np
+
+from adaptive_ai import AdaptiveAI
+from beta import NoiseLayer
+from emergence import EmergenceDetector
+from engine import Engine, StepResult
+from events import EventLog
+from gamma import FocusObserver
+from grid import Grid
+from homeostat import Homeostat
+from meta import RuleEvolver
+from observers import ObserverPopulation
+from omega import Memory
+from patterns import PatternDetector
+from phi import DiffusionRule
+from barrier_sim import BarrierField
+from observers import load_law_library, save_law_library
+from agents import AgentLayer
+
+
+# ---------------------------------------------------------------------------
+# sparkline helpers
+# ---------------------------------------------------------------------------
+
+_SPARK_CHARS = " ._-=+*#@"   # 9 levels (all ASCII)
+_SPARK_LO, _SPARK_HI = -30.0, 30.0
+
+
+def _spark_char(v: float) -> str:
+    frac = (v - _SPARK_LO) / (_SPARK_HI - _SPARK_LO)
+    idx = int(min(len(_SPARK_CHARS) - 1, max(0, frac * len(_SPARK_CHARS))))
+    return _SPARK_CHARS[idx]
+
+
+def _sparkline(values: list[float], width: int = 20) -> str:
+    tail = values[-width:] if len(values) >= width else values
+    return "".join(_spark_char(v) for v in tail)
+
+
+# ---------------------------------------------------------------------------
+# ASCII mid-Z slice printer
+# ---------------------------------------------------------------------------
+
+_GRID_CHARS = " .:-=+*#%@"
+
+
+def _print_grid(psi: np.ndarray, label: str = "") -> None:
+    sl = psi[psi.shape[0] // 2] if psi.ndim == 3 else psi
+    if label:
+        print(f"  {label}")
+    for row in sl:
+        print(
+            "  "
+            + "".join(
+                _GRID_CHARS[min(len(_GRID_CHARS) - 1, int(v * len(_GRID_CHARS)))]
+                for v in row
+            )
+        )
+
+
+# ---------------------------------------------------------------------------
+# engine factory — all layers on
+# ---------------------------------------------------------------------------
+
+LAW_LIBRARY_PATH = "laws.pkl"
+
+
+def build_full_engine(size: int = 32, seed: int = 42, use_barrier: bool = True,
+                      laws_library_path: str | None = None,
+                      use_agents: bool = True) -> Engine:
+    """Build an engine with every analysis layer enabled."""
+    grid = Grid(shape=(size, size, size), seed=seed)
+
+    barrier = BarrierField(cross=0.30, seed=seed) if use_barrier else None
+    agents  = AgentLayer(grid_shape=grid.shape, n_initial=30, seed=seed) if use_agents else None
+
+    # Load accumulated law library so emergent laws persist across runs
+    law_library = load_law_library(laws_library_path or LAW_LIBRARY_PATH)
+
+    engine = Engine(
+        grid=grid,
+        rule=DiffusionRule(),
+        noise=NoiseLayer(scale=0.015, seed=seed),
+        observer=FocusObserver(),
+        memory=Memory(capacity=64),
+        detector=EmergenceDetector(window=30, threshold=0.6),
+        patterns=PatternDetector(patch_size=3, threshold=0.5),
+        event_log=EventLog(),
+        evolver=RuleEvolver(),
+        homeostat=Homeostat(seed=seed),
+        adaptive_ai=AdaptiveAI(seed=seed),
+        observers=ObserverPopulation(
+            size=16,
+            seed=seed,
+            law_library=law_library,
+        ),
+        barrier_field=barrier,
+        barrier_coupling=0.05,
+        agent_layer=agents,
+    )
+    engine.observers.grid_size = size  # v14: tag grid size for scale-invariance tracking
+
+    return engine
+
+
+# ---------------------------------------------------------------------------
+# per-tick layer banner
+# ---------------------------------------------------------------------------
+
+def _layer_banner(engine: Engine, result: StepResult) -> None:
+    """Print a compact per-tick layer status line."""
+    h = engine.homeostat
+    phase = h.phase if h else "?"
+    pressure = h.pressure if h else 0.0
+
+    # fitness sparkline
+    hist = engine.fitness.history
+    spark = _sparkline(hist)
+
+    print(
+        f"t={result.t:4d}  "
+        f"fit={result.fitness:+7.2f}  "
+        f"spark=[{spark}]  "
+        f"phase={phase:<8}  "
+        f"P={pressure:+.2f}  "
+        f"mode={result.mode:<7}  "
+        f"noise={result.noise_level:.4f}"
+    )
+
+    # events + mutations on their own line
+    for ev in result.events:
+        print(f"         event: {ev}")
+    if result.mutation:
+        print(f"         Phi-EVOLVE: {result.mutation}")
+    if result.ai_decision is not None and result.ai_decision.is_action():
+        print(f"         AI: {result.ai_decision.describe()}")
+
+
+# ---------------------------------------------------------------------------
+# end-of-run attribution report
+# ---------------------------------------------------------------------------
+
+def _attribution_report(engine: Engine, save_path: str = LAW_LIBRARY_PATH) -> None:
+    print()
+    print("=" * 72)
+    print("ATTRIBUTION REPORT — all causal layers")
+    print("=" * 72)
+
+    obs = engine.observers
+    if obs is None or not obs.agency_pool:
+        print("  (no observer population / no laws active)")
+        return
+
+    # --- fitness credit summary ----------------------------------------
+    if obs.law_fitness_credit:
+        print()
+        print("  EMA fitness credit  (who correlated with fitness changes):")
+        sorted_fc = sorted(
+            obs.law_fitness_credit.items(), key=lambda kv: abs(kv[1]), reverse=True
+        )
+        for lid, c in sorted_fc:
+            trend = obs.credit_trend(lid)
+            cf = obs.counterfactual_credit.get(lid)
+            cf_str = ""
+            if cf is not None:
+                agree = "ok" if (c > 0) == (cf > 0) else "!!"
+                cf_str = f"   CF={cf:+.4f} [{agree}]"
+            print(f"    [{lid:18s}]  EMA={c:+.6f} {trend}{cf_str}")
+
+    # --- counterfactual credit ----------------------------------------
+    if obs.counterfactual_credit:
+        print()
+        print(
+            f"  Counterfactual credit  "
+            f"(n={obs._cf_probe_count} probes — actual causal effect):"
+        )
+        sorted_cf = sorted(
+            obs.counterfactual_credit.items(), key=lambda kv: abs(kv[1]), reverse=True
+        )
+        max_abs = max(abs(c) for _, c in sorted_cf) if sorted_cf else 1.0
+        for lid, c in sorted_cf:
+            bar_len = int(20 * abs(c) / max(max_abs, 1e-9))
+            bar = ("#" * bar_len).ljust(20)
+            sign = "+" if c >= 0 else "-"
+            print(f"    [{lid:18s}]  {sign}[{bar}]  {c:+.6f}")
+
+    # --- global modifier breakdown (Shapley pool) ---------------------
+    mc = obs.modifier_credit
+    mc_total = sum(abs(v) for v in mc.values())
+    print()
+    if mc_total > 1e-9:
+        print("  Global modifier breakdown (Shapley pool):")
+        for mod in ("maturity", "elasticity", "state", "peer", "cf"):
+            v = mc[mod]
+            pct = 100.0 * abs(v) / mc_total
+            bar = ("#" * int(pct / 5)).ljust(20)
+            print(f"    {mod:<12}  {v:+.6f}  {pct:5.1f}%  [{bar}]")
+    else:
+        print("  Global modifier breakdown: (accumulating — run more ticks)")
+
+    # --- per-law Shapley modifier breakdown (top 4 laws) --------------
+    if obs.law_modifier_credit:
+        print()
+        print("  Per-law modifier breakdown (top 4 by |EMA credit|):")
+        top4 = sorted(
+            obs.law_fitness_credit.items(), key=lambda kv: abs(kv[1]), reverse=True
+        )[:4]
+        for lid, _ in top4:
+            lmc = obs.law_modifier_credit.get(lid)
+            if not lmc:
+                continue
+            lmc_total = sum(abs(v) for v in lmc.values())
+            if lmc_total < 1e-9:
+                continue
+            dom = max(lmc, key=lambda m: abs(lmc[m]))
+            parts = []
+            for mod in ("maturity", "elasticity", "state", "peer", "cf"):
+                v = lmc[mod]
+                pct = 100.0 * abs(v) / lmc_total
+                marker = " <--" if mod == dom else "    "
+                parts.append(f"{mod}={v:+.5f}({pct:.0f}%){marker}")
+            print(f"    [{lid}]:")
+            for p in parts:
+                print(f"      {p}")
+
+    # --- regime-segmented credit --------------------------------------
+    if obs._regime_credit:
+        print()
+        print(
+            f"  Regime-segmented credit  "
+            f"(current phase={obs._current_phase!r}  "
+            f"shift@t={obs._phase_transition_tick}):"
+        )
+        for ph, ph_credit in sorted(obs._regime_credit.items()):
+            marker = "  <-- current" if ph == obs._current_phase else ""
+            top_ph = sorted(ph_credit.items(), key=lambda kv: abs(kv[1]), reverse=True)[:3]
+            print(f"    @{ph}{marker}:")
+            for lid, c in top_ph:
+                print(f"      [{lid:18s}]  {c:+.6f}")
+            # per-phase modifier breakdown
+            ph_mc = obs._regime_modifier_credit.get(ph, {})
+            ph_total = sum(abs(v) for v in ph_mc.values())
+            if ph_total > 1e-9:
+                mc_parts = "  ".join(
+                    f"{m}={v:+.4f}({100*abs(v)/ph_total:.0f}%)"
+                    for m, v in ph_mc.items()
+                )
+                print(f"      modifiers: {mc_parts}")
+
+    # --- attribution event log ----------------------------------------
+    evt_lines = obs.attribution_report_lines()
+    if evt_lines:
+        print()
+        print("  Attribution event log (significant delta-fitness events):")
+        for line in evt_lines:
+            print(line)
+    else:
+        print()
+        print("  Attribution event log: (no significant events yet — "
+              "run more steps or lower threshold)")
+
+    # --- disagreement flags -------------------------------------------
+    disagreements = []
+    for lid, cf_c in obs.counterfactual_credit.items():
+        ema_c = obs.law_fitness_credit.get(lid, 0.0)
+        if abs(cf_c) > 0.005 and abs(ema_c) > 0.005:
+            if (cf_c > 0) != (ema_c > 0):
+                disagreements.append((lid, ema_c, cf_c))
+    if disagreements:
+        print()
+        print("  !!! ATTRIBUTION DISAGREEMENTS (EMA vs CF sign differs):")
+        for lid, ema_c, cf_c in disagreements:
+            print(f"    [{lid}]  EMA={ema_c:+.4f}  CF={cf_c:+.4f}  "
+                  f"-- EMA may be spurious correlation; trust CF")
+    else:
+        print()
+        print("  Attribution agreement: EMA and CF credit have consistent signs.")
+
+    # --- second-order emergence diagnostics ----------------------------
+    print()
+    print("  Second-order emergence (law breeding + guided mutation):")
+    bred_total = getattr(obs, "bred_law_count", 0)
+    print(f"    bred law candidates this run: {bred_total}")
+
+    # Count bred candidates still in the pool (marked by "bred:" in contradiction_detail)
+    bred_in_pool = sum(
+        1 for c in obs.law_candidates
+        if getattr(c, "contradiction_detail", "").startswith("bred:")
+    )
+    print(f"    bred candidates still in pool: {bred_in_pool}")
+
+    third_order = getattr(obs, "third_order_guided_count", 0)
+    print(f"    3rd-order guided breeding decisions: {third_order}")
+    if third_order > 0:
+        dw = obs.get_breed_guidance()["direction_weight"]
+        print(f"    active bias: {' '.join(f'{d}={w:.2f}' for d, w in sorted(dw.items()))}")
+
+    # Law-guided mutation stats from evolver
+    evolver = engine.evolver
+    if evolver is not None:
+        guided = getattr(evolver, "law_guided_count", 0)
+        vetoed = getattr(evolver, "law_vetoed_count", 0)
+        reinforced = getattr(evolver, "law_reinforced_count", 0)
+        last_align = getattr(evolver, "last_law_alignment", 0.0)
+        total_mut = len(evolver.mutation_log)
+        print(
+            f"    Φ mutations total={total_mut}  law-guided={guided}  "
+            f"vetoed={vetoed}  reinforced={reinforced}  "
+            f"last_align={last_align:+.3f}"
+        )
+    else:
+        print("    (no evolver)")
+
+    # --- genealogy tree -----------------------------------------------
+    law_lib = load_law_library(save_path)
+    universal = law_lib.get("meta_laws_universal", [])
+    bred_laws = [ml for ml in universal if getattr(ml, "bred_from", ())]
+    if bred_laws:
+        print()
+        print("  Law Genealogy Tree:")
+        all_u = {ml.law_id: ml for ml in universal}
+        all_parent_ids = {pid for ml in bred_laws for pid in ml.bred_from}
+        roots = [ml for ml in universal
+                 if ml.law_id in all_parent_ids and not getattr(ml, "bred_from", ())]
+        printed: set[str] = set()
+
+        def _print_tree(lid: str, indent: int) -> None:
+            ml = all_u.get(lid)
+            if not ml or lid in printed:
+                return
+            printed.add(lid)
+            conf = obs.law_library_confidence.get(
+                lid, getattr(ml, "prediction_confidence", 0.5))
+            gen = getattr(ml, "generation", 1)
+            prefix = "  " * indent
+            marker = "|-- " if indent else ""
+            print(f"    {prefix}{marker}{lid} "
+                  f"(gen={gen} dir={ml.dominant_direction} "
+                  f"stab={ml.stability_of_recurrence:.3f} conf={conf:.2f})")
+            for child in [c for c in bred_laws if lid in c.bred_from]:
+                _print_tree(child.law_id, indent + 1)
+
+        for root in roots:
+            _print_tree(root.law_id, 0)
+        orphans = [ml for ml in bred_laws if ml.law_id not in printed]
+        if orphans:
+            print("    (orphaned — parents fossilized or absent):")
+            for ml in orphans:
+                print(f"      {ml.law_id} bred_from={ml.bred_from}")
+
+    # --- law death / fossil / revival ---------------------------------
+    kill_evts = law_lib.get("kill_events", [])
+    fossil_laws_d = law_lib.get("fossil_laws", {})
+    revived = law_lib.get("revived_this_run", [])
+    if kill_evts:
+        print()
+        print("  Law Death Events (last 5):")
+        for ev in kill_evts[-5:]:
+            reason = ev.get("reason", "low_conf")
+            print(f"    [run {ev['run']}] {ev['law_id']}  "
+                  f"conf={ev['final_confidence']:.2f}  reason={reason}")
+    if fossil_laws_d:
+        absent_count = sum(1 for f in fossil_laws_d.values()
+                           if f.get("absence_fossilized"))
+        print(f"  Fossil graveyard: {len(fossil_laws_d)} total "
+              f"({absent_count} absence-killed)")
+    if revived:
+        print()
+        for ev in revived:
+            print(f"  REVIVED: {ev['law_id']} at run {ev['run']}")
+
+    # --- causal prediction scorecard ------------------------------------
+    pred_stats = law_lib.get("prediction_stats", {})
+    hits_run = getattr(obs, "_prediction_hits", {})
+    misses_run = getattr(obs, "_prediction_misses", {})
+    all_pred_lids = sorted(
+        {lid for lid in list(pred_stats) + list(hits_run) + list(misses_run)}
+    )
+    if all_pred_lids:
+        print()
+        print("  Causal Prediction Scorecard (cumulative):")
+        total_hits, total_misses = 0, 0
+        for lid in all_pred_lids:
+            s = pred_stats.get(lid, {})
+            h = int(s.get("hits", 0))
+            m = int(s.get("misses", 0))
+            total = h + m
+            acc = h / total if total > 0 else float("nan")
+            conf = obs.law_library_confidence.get(lid, 0.5)
+            # find direction
+            pool_law = next((l for l in obs.agency_pool if l["law_id"] == lid), None)
+            direction = pool_law["dominant_direction"] if pool_law else "?"
+            h_run = hits_run.get(lid, 0)
+            m_run = misses_run.get(lid, 0)
+            acc_str = f"{acc:.2f}" if total > 0 else "  --"
+            print(f"    {lid}  dir={direction:<8}  "
+                  f"hits={h:<4}  misses={m:<4}  acc={acc_str}  "
+                  f"conf={conf:.3f}  [this run: +{h_run}/-{m_run}]")
+            total_hits += h
+            total_misses += m
+        grand_total = total_hits + total_misses
+        grand_acc = total_hits / grand_total if grand_total > 0 else 0.0
+        print(f"    TOTAL: hits={total_hits}  misses={total_misses}  "
+              f"accuracy={grand_acc:.2f}")
+
+    # --- anomaly log (missed predictions with context) --------------------
+    miss_log = law_lib.get("prediction_miss_log", [])
+    if miss_log:
+        print()
+        print("  Prediction Anomalies (last 5 misses):")
+        for ev in miss_log[-5:]:
+            actual = " or ".join(sorted(set(ev["actual_dirs"])))
+            print(f"    t={ev['expired_t']:<4}  {ev['law_id']}  "
+                  f"predicted={ev['predicted_dir']:<8}  actual={actual:<8}  "
+                  f"env={ev['env_at_cast']}")
+
+    # --- perturbation report -----------------------------------------------
+    if obs and obs.suppression_log:
+        import numpy as np
+        print()
+        print("  Perturbation Experiment:")
+        for ev in obs.suppression_log:
+            lid = ev["law_id"]
+            t_sup = ev["t"]
+            fit_before = ev["fitness_before"]
+            cands_before = ev["candidates_before"]
+            # Post-suppression metrics
+            hist = engine.fitness.history
+            fit_after = float(np.mean(hist[-20:])) if len(hist) >= 20 else (float(np.mean(hist)) if hist else float("nan"))
+            cands_after = len(obs.law_candidates)
+            n_new_cands = cands_after - cands_before
+            # Check if suppressed law re-bred (appears in new candidates)
+            reborn = any(lid in (getattr(c, "contradiction_detail", "") or "")
+                         for c in obs.law_candidates)
+            print(f"    suppressed: {lid}  at t={t_sup}")
+            print(f"    fitness before: {fit_before:+.2f}  →  after(last 20t avg): {fit_after:+.2f}")
+            print(f"    new candidates since suppression: {n_new_cands}")
+            print(f"    law re-emerged: {'YES' if reborn else 'no'}")
+            # UNEXPECTED events after suppression
+            n_unx = sum(1 for e in engine.event_log.events
+                        if e.kind == "UNEXPECTED" and e.t >= t_sup)
+            print(f"    UNEXPECTED events after suppression: {n_unx}")
+
+    print("=" * 72)
+
+
+# ---------------------------------------------------------------------------
+# natural language law export
+# ---------------------------------------------------------------------------
+
+_PARAM_PHRASES: dict[str, dict[str, str]] = {
+    "birth_lo": {
+        "decrease": "lowers the activation floor (weaker inputs can ignite cells)",
+        "increase": "raises the activation floor (only stronger inputs can activate cells)",
+    },
+    "birth_hi": {
+        "decrease": "suppresses the activation ceiling (high-intensity bursts are blocked)",
+        "increase": "raises the activation ceiling (high-intensity activations permitted)",
+    },
+    "decay": {
+        "decrease": "slows decay (active patterns linger longer before fading)",
+        "increase": "accelerates decay (patterns dissolve quickly, field turns over fast)",
+    },
+    "rate": {
+        "decrease": "slows diffusion (patterns stay local, less field-wide spreading)",
+        "increase": "speeds up diffusion (patterns propagate across voxels faster)",
+    },
+    "weight": {
+        "decrease": "reduces the rule's overall amplitude (subtler influence)",
+        "increase": "amplifies the rule's overall amplitude (stronger influence)",
+    },
+    "memory_coupling_strength": {
+        "decrease": "decouples from memory (field reacts to present, ignores past)",
+        "increase": "strengthens memory coupling (past states echo forward)",
+    },
+    "spatial_coherence": {
+        "decrease": "reduces spatial synchrony (neighboring voxels act independently)",
+        "increase": "increases spatial synchrony (neighboring voxels lock together)",
+    },
+    "temporal_persistence": {
+        "decrease": "shortens pattern lifetime (structures dissolve faster over time)",
+        "increase": "extends pattern lifetime (structures hold their shape longer)",
+    },
+    "entropy_control": {
+        "decrease": "suppresses noise injection (more deterministic, fewer surprises)",
+        "increase": "injects entropy (more randomness, less predictable evolution)",
+    },
+}
+
+_ENV_DESC: dict[str, str] = {
+    "L": ("low-activity", "falling", "low-entropy"),
+    "M": ("mid-activity", "stable",  "mid-entropy"),
+    "H": ("high-activity", "rising",  "high-entropy"),
+    "0": ("",              "neutral", ""),
+    "+": ("",              "rising",  ""),
+    "-": ("",              "falling", ""),
+}
+
+_META_LABEL: dict[str, str] = {
+    "recurrent_hysteresis_cycle":    "Hysteresis Cycle",
+    "entropy_collapse_class":        "Entropy Collapse",
+    "universal_bifurcation_pattern": "Universal Bifurcation",
+    "meta_stability_law":            "Meta-Stability",
+}
+
+_COLLAPSE_CONSEQUENCE: dict[str, str] = {
+    # keyed by (birth_lo_sign, birth_hi_sign)
+    ("down", "down"): (
+        "compresses the activation window from both sides — "
+        "the field is driven into a narrow, low-activity attractor"
+    ),
+    ("down", "up"): (
+        "widens the activation range asymmetrically — "
+        "easier to ignite but harder to sustain at peak, "
+        "nudging patterns into a mid-range collapse"
+    ),
+    ("up", "up"): (
+        "raises both activation thresholds uniformly — "
+        "existing structures become harder to refresh, "
+        "the field crystallizes in place rather than growing"
+    ),
+    ("up", "down"): (
+        "narrows the birth window from both ends — "
+        "only a tightly-constrained intensity band can activate new cells, "
+        "freezing the field's complexity"
+    ),
+}
+
+
+def _env_sentence(tag: str) -> str:
+    if not tag or len(tag) < 3:
+        return "across general conditions"
+    fit_map  = {"L": "low-fitness",  "M": "mid-fitness",  "H": "high-fitness"}
+    trend_map = {"-": "falling",      "0": "stable",       "+": "rising"}
+    ent_map  = {"L": "low-entropy",  "M": "mid-entropy",  "H": "high-entropy"}
+    fit   = fit_map.get(tag[0], tag[0])
+    trend = trend_map.get(tag[1], tag[1])
+    ent   = ent_map.get(tag[2], tag[2])
+    return f"in {fit}, {trend}-trend, {ent} environments"
+
+
+def law_to_sentence(ml, top_n: int = 3) -> str:
+    """Translate a MetaLaw's policy_vector into a plain-English description."""
+    pv: dict[str, float] = getattr(ml, "policy_vector", None) or {}
+    if not pv:
+        return "(no policy vector — law predates v8)"
+
+    # Sort by absolute magnitude, take top_n
+    ranked = sorted(pv.items(), key=lambda kv: -abs(kv[1]))[:top_n]
+
+    # Build action clauses
+    clauses: list[str] = []
+    for param, val in ranked:
+        direction = "increase" if val > 0 else "decrease"
+        phrase = _PARAM_PHRASES.get(param, {}).get(direction)
+        if phrase:
+            pct = abs(val) * 100
+            clauses.append(f"{phrase} ({pct:.1f}%)")
+
+    # Determine consequence from birth_lo / birth_hi signs
+    blo = pv.get("birth_lo", 0.0)
+    bhi = pv.get("birth_hi", 0.0)
+    blo_sign = "down" if blo < 0 else "up"
+    bhi_sign = "down" if bhi < 0 else "up"
+    consequence = _COLLAPSE_CONSEQUENCE.get((blo_sign, bhi_sign), "")
+
+    # Assemble sentence
+    env = _env_sentence(getattr(ml, "environment_tag", ""))
+    meta = _META_LABEL.get(ml.meta_type, ml.meta_type)
+    bred = getattr(ml, "bred_from", ())
+    origin = f"bred from {bred[0]} × {bred[1]}" if bred else "observed directly"
+
+    parts = [f"[{meta}, {origin}, {env}]"]
+    if clauses:
+        parts.append("Mechanism: " + "; ".join(clauses) + ".")
+    if consequence:
+        parts.append(f"Effect: {consequence}.")
+    return "\n    ".join(parts)
+
+
+def _nl_law_report(law_lib: dict, law_confidence: dict | None = None) -> None:
+    """Print natural language descriptions of all universal laws."""
+    universal = law_lib.get("meta_laws_universal", [])
+    lc = law_confidence or law_lib.get("law_confidence", {})
+    if not universal:
+        return
+
+    # v14: build grid_size set per universal law_id from back-tagged entries
+    entry_grid_sizes: dict[str, set] = {}
+    for e in law_lib.get("entries", []):
+        lid = e.get("universal_law_id")
+        gs = e.get("grid_size", 0)
+        if lid and gs:
+            entry_grid_sizes.setdefault(lid, set()).add(gs)
+
+    print()
+    print("=" * 72)
+    print("  Natural Language Law Export")
+    print("=" * 72)
+
+    for ml in sorted(universal,
+                     key=lambda m: -lc.get(m.law_id, getattr(m, "prediction_confidence", 0.5))):
+        conf = lc.get(ml.law_id, getattr(ml, "prediction_confidence", 0.5))
+        gen  = getattr(ml, "generation", 1)
+        stab = getattr(ml, "stability_of_recurrence", 0.0)
+        seeds = len(getattr(ml, "seed_ids", set()))
+
+        scales = sorted(entry_grid_sizes.get(ml.law_id, set()))
+        scale_str = "+".join(f"{s}³" for s in scales) if scales else "?"
+
+        print()
+        print(f"  {ml.law_id}  dir={ml.dominant_direction}  "
+              f"gen={gen}  conf={conf:.3f}  stab={stab:.3f}  seeds={seeds}  scales={scale_str}")
+        sentence = law_to_sentence(ml)
+        for line in sentence.split("\n"):
+            print(f"    {line}")
+
+    print()
+    print("=" * 72)
+
+
+# ---------------------------------------------------------------------------
+# island convergence report
+# ---------------------------------------------------------------------------
+
+def _island_report(law_lib: dict) -> None:
+    """Print which universal laws appeared on how many independent seed islands.
+
+    Island ranges group seeds by value into 4 bands that span the full
+    seed space used in practice:
+      A = 1–50  (early seeds)
+      B = 51–150
+      C = 151–250
+      D = 251–350
+    Laws that span all 4 bands evolved independently across diverse starting
+    conditions and are the strongest universals.
+    """
+    def _island_of(sid: int) -> str:
+        if 1 <= sid <= 50:   return "A"
+        if 51 <= sid <= 150: return "B"
+        if 151 <= sid <= 250: return "C"
+        if 251 <= sid <= 350: return "D"
+        return "?"
+
+    universal = law_lib.get("meta_laws_universal", [])
+    if not universal:
+        print("  (no universal laws to report)")
+        return
+    print()
+    print("=" * 72)
+    print("  Island Convergence Report")
+    print("  Islands: A=seeds 1-50  B=51-150  C=151-250  D=251-350")
+    print("=" * 72)
+    for ml in sorted(universal, key=lambda m: -len(getattr(m, "seed_ids", set()))):
+        seeds = getattr(ml, "seed_ids", set())
+        islands = sorted({_island_of(s) for s in seeds} - {"?"})
+        n_seeds = len(seeds)
+        n_members = getattr(ml, "member_count", 0)
+        conf = getattr(ml, "prediction_confidence", 0.5)
+        gen = getattr(ml, "generation", 1)
+        bred = getattr(ml, "bred_from", ())
+        bred_tag = f" bred={bred}" if bred else ""
+        print(f"  {ml.law_id}  dir={ml.dominant_direction:<8}  "
+              f"islands={''.join(islands) or '?':<4}  seeds={n_seeds:<3}  "
+              f"members={n_members:<4}  conf={conf:.2f}  gen={gen}{bred_tag}")
+    n_all4 = sum(
+        1 for ml in universal
+        if len({_island_of(s) for s in getattr(ml, "seed_ids", set())} - {"?"}) >= 4
+    )
+    print(f"\n  Laws on all 4 islands: {n_all4} / {len(universal)}")
+    print("=" * 72)
+
+
+# ---------------------------------------------------------------------------
+# main runner
+# ---------------------------------------------------------------------------
+
+def run_demo(
+    steps: int = 80,
+    size: int = 16,
+    grid_every: int = 10,
+    no_viz: bool = False,
+    seed: int = 42,
+    laws_library_path: str | None = None,
+    island_report: bool = False,
+    suppress_law: str | None = None,
+    suppress_at: int = 50,
+) -> None:
+    engine = build_full_engine(size=size, seed=seed,
+                               laws_library_path=laws_library_path)
+    # More frequent CF probes for the demo (default is every 20 ticks)
+    engine._cf_interval = 10
+
+    print("=" * 72)
+    print(f"Yunabi — all-layers demo  "
+          f"size={size}^3  steps={steps}  seed={seed}")
+    print("Layers: Phi(DiffusionRule)  beta(Noise)  gamma(Focus)  "
+          "Omega(Memory)")
+    print("        EmergenceDetector  PatternDetector  EventLog  "
+          "RuleEvolver")
+    print("        Homeostat  AdaptiveAI  ObserverPopulation(16)")
+    print("        CF-probes every 10 ticks  Shapley attribution  "
+          "regime-segmented credit")
+    if engine.barrier_field is not None:
+        print("        BarrierField(cross=0.30, coupling=0.05) — symmetric oscillator coupled")
+    if engine.agent_layer is not None:
+        print("        AgentLayer(genome evolution, trophic levels, niche construction, "
+              "flee/chase coevolution, species tracking, monoculture->field disruption, "
+              "age death, entropy stress, density grazing, niche reproduction, "
+              "sexual crossover, spatial memory, kin-weighted altruism, "
+              "chemical signaling, clade/phylo tracking, seasonal cycles)")
+    print("=" * 72)
+
+    fitness_history: list[float] = []
+    suppression_done = False
+
+    for step in range(steps):
+        # v14: perturbation — suppress law at specified tick
+        if suppress_law and not suppression_done and step == suppress_at:
+            obs = engine.observers
+            if obs:
+                fitness_before = float(result.fitness) if step > 0 else 0.0
+                obs.suppressed_law_ids.add(suppress_law)
+                obs.suppression_log.append({
+                    "law_id": suppress_law,
+                    "t": step,
+                    "fitness_before": fitness_before,
+                    "candidates_before": len(obs.law_candidates),
+                })
+                print(f"\n  [PERTURBATION] suppressed {suppress_law} at t={step}  "
+                      f"fitness={fitness_before:+.2f}\n")
+            suppression_done = True
+
+        result = engine.step()
+        fitness_history.append(result.fitness)
+
+        _layer_banner(engine, result)
+
+        # Agent layer summary every 10 ticks
+        if engine.agent_layer is not None and (step + 1) % 10 == 0:
+            print("  " + engine.agent_layer.summary_line(result.t))
+
+        # ASCII grid snapshot every N ticks
+        if (step + 1) % grid_every == 0:
+            n_clusters = 0
+            try:
+                from emergence import label_clusters
+                labels = label_clusters(result.psi, threshold=0.6)
+                n_clusters = int(labels.max())
+            except Exception:
+                pass
+            print(
+                f"  -- grid snapshot t={result.t}  "
+                f"clusters={n_clusters}  "
+                f"CF_probes_so_far={engine.observers._cf_probe_count if engine.observers else 0}"
+            )
+            _print_grid(result.psi, label=f"Psi mid-Z slice (t={result.t})")
+
+    # ---- per-run summary from engine ----------------------------------
+    print()
+    print("=" * 72)
+    print(f"Run finished at t={engine.t}")
+    h = engine.homeostat
+    if h:
+        print(
+            f"Homeostat: phase={h.phase}  pressure={h.pressure:.2f}  "
+            f"transitions={len(h.transitions)}"
+        )
+    f_sys = engine.fitness
+    print(
+        f"Fitness: avg(50)={f_sys.rolling_avg(50):+.2f}  "
+        f"trend={f_sys.trend():+.2f}  "
+        f"history={len(f_sys.history)}"
+    )
+    if engine.observers:
+        for line in engine.observers.summary():
+            print(line)
+
+    if engine.agent_layer is not None:
+        print()
+        print("=" * 72)
+        print(engine.agent_layer.full_report())
+
+    # ---- attribution report -------------------------------------------
+    _attribution_report(engine, save_path=laws_library_path or LAW_LIBRARY_PATH)
+
+    # ---- save emergent laws (before NL/island reports so they see current data)
+    if engine.observers is not None:
+        save_path = laws_library_path or LAW_LIBRARY_PATH
+        run_id = engine.observers._library_run_id + 1  # monotonically unique per save
+        strict, loose, universal, history, _ = save_law_library(
+            engine.observers, save_path, run_id=run_id
+        )
+        print(f"\n[laws] {save_path}: "
+              f"strict={len(strict)} loose={len(loose)} universal={len(universal)} "
+              f"candidates={len(engine.observers.law_candidates)}")
+
+    # ---- island convergence report (opt-in) ----------
+    if island_report:
+        _island_report(load_law_library(laws_library_path or LAW_LIBRARY_PATH))
+
+    # ---- natural language law export (always on when laws exist) ----------
+    _nl_law_report(
+        load_law_library(laws_library_path or LAW_LIBRARY_PATH),
+        law_confidence=engine.observers.law_library_confidence if engine.observers else None,
+    )
+
+    # ---- matplotlib visual --------------------------------------------
+    if not no_viz:
+        print()
+        print("Opening matplotlib visualization...")
+        print("  Panel 1: Psi (state field, mid-Z slice)")
+        print("  Panel 2: Stability (voxel tick age)")
+        print("  Panel 3: Chaos (rolling std)")
+        print("  Panel 4: Emergent clusters (3D-labelled, sliced)")
+        try:
+            import matplotlib
+            matplotlib.use("TkAgg")  # works on most Windows setups
+        except Exception:
+            pass
+        try:
+            from viz import MultiPanelViz
+            # Run an extra 100 animated steps so the user can see live dynamics
+            viz = MultiPanelViz(engine, steps=100)
+            viz.run()
+        except ImportError as exc:
+            print(f"  (matplotlib not available: {exc})")
+        except Exception as exc:
+            print(f"  (viz error: {exc})")
+
+
+# ---------------------------------------------------------------------------
+# entry point
+# ---------------------------------------------------------------------------
+
+def _parse(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Yunabi all-layers demo")
+    p.add_argument("--steps", type=int, default=80)
+    p.add_argument("--size", type=int, default=16,
+                   help="voxel grid edge length (grid is size^3)")
+    p.add_argument("--grid-every", type=int, default=10,
+                   help="print ASCII grid slice every N ticks")
+    p.add_argument("--no-viz", action="store_true",
+                   help="skip matplotlib visualization")
+    p.add_argument("--seed", type=int, default=42)
+    return p.parse_args(argv)
+
+
+if __name__ == "__main__":
+    args = _parse()
+    run_demo(
+        steps=args.steps,
+        size=args.size,
+        grid_every=args.grid_every,
+        no_viz=args.no_viz,
+        seed=args.seed,
+    )
