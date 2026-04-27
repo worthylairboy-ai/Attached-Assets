@@ -1,0 +1,189 @@
+"""weather.py — WeatherSystem: transient Ψ field perturbations.
+
+Five weather types, each a Gaussian field modifier lasting N ticks:
+  eddy          — swirling Ψ concentration blob (local food bonus)
+  drought       — regional Ψ depletion (local food penalty)
+  thermal_bloom — above-normal Ψ injection (temporary bonanza patch)
+  signal_storm  — chemical signal noise + mild Ψ disruption
+  cold_snap     — field-wide Ψ attenuation (global productivity penalty)
+
+Called by engine.step() after CA commit, before agent layer. Modifies psi
+(and optionally sig) in-place. Returns PrimeEvent list for the event log.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from events import PrimeEvent
+
+
+# ── tunables ──────────────────────────────────────────────────────────────
+
+WEATHER_TICK_PROB  = 0.04   # probability of a new event spawning per tick
+WEATHER_MAX_ACTIVE = 2      # max simultaneous weather events
+
+# Per-type parameter ranges: (duration_ticks, strength, spatial_radius_voxels)
+_PARAMS: dict[str, dict] = {
+    "eddy":          {"duration": (10, 25), "strength": (0.08, 0.25), "radius": (1.5, 3.5)},
+    "drought":       {"duration": (15, 35), "strength": (0.10, 0.35), "radius": (2.5, 5.5)},
+    "thermal_bloom": {"duration": (5,  15), "strength": (0.15, 0.45), "radius": (1.5, 3.5)},
+    "signal_storm":  {"duration": (8,  18), "strength": (0.25, 0.65), "radius": (2.5, 5.0)},
+    "cold_snap":     {"duration": (12, 25), "strength": (0.04, 0.18), "radius": (5.0, 9.0)},
+}
+
+_KIND_MAP: dict[str, str] = {
+    "eddy":          "NEW",
+    "drought":       "UNEXPECTED",
+    "thermal_bloom": "NEW",
+    "signal_storm":  "UNEXPECTED",
+    "cold_snap":     "UNEXPECTED",
+}
+
+_WEATHER_TYPES = list(_PARAMS.keys())
+
+
+# ── data class ────────────────────────────────────────────────────────────
+
+@dataclass
+class WeatherEvent:
+    kind:       str
+    start_t:    int
+    duration:   int
+    strength:   float
+    center:     np.ndarray   # (z, y, x) integer coords
+    radius:     float
+    ticks_left: int = field(default=0, init=False)
+
+    def __post_init__(self) -> None:
+        self.ticks_left = self.duration
+
+
+# ── WeatherSystem ─────────────────────────────────────────────────────────
+
+class WeatherSystem:
+    """Spawns and applies transient Ψ / signal perturbations each tick."""
+
+    def __init__(self, seed: int | None = None) -> None:
+        self._rng    = np.random.default_rng(seed)
+        self._active: list[WeatherEvent] = []
+
+    # ── public API ────────────────────────────────────────────────────────
+
+    def step(
+        self,
+        psi: np.ndarray,
+        t:   int,
+        *,
+        sig: np.ndarray | None = None,
+    ) -> list[PrimeEvent]:
+        """Apply all active events; possibly spawn a new one. Returns new PrimeEvents."""
+        shape  = psi.shape
+        events: list[PrimeEvent] = []
+
+        # Maybe spawn a new weather event
+        if (len(self._active) < WEATHER_MAX_ACTIVE
+                and float(self._rng.random()) < WEATHER_TICK_PROB):
+            kind   = str(self._rng.choice(_WEATHER_TYPES))
+            p      = _PARAMS[kind]
+            dur    = int(self._rng.integers(p["duration"][0], p["duration"][1] + 1))
+            str_   = float(self._rng.uniform(*p["strength"]))
+            rad    = float(self._rng.uniform(*p["radius"]))
+            center = self._rng.integers(0, np.array(shape))
+            ev     = WeatherEvent(kind=kind, start_t=t, duration=dur,
+                                  strength=str_, center=center, radius=rad)
+            self._active.append(ev)
+            events.append(PrimeEvent(
+                t=t,
+                kind=_KIND_MAP[kind],
+                description=(
+                    f"weather {kind}: str={str_:.2f} r={rad:.1f}vx "
+                    f"dur={dur}t @ {tuple(center.tolist())}"
+                ),
+                payload={"weather": kind, "strength": str_,
+                         "radius": rad, "duration": dur,
+                         "center": center.tolist()},
+            ))
+
+        # Apply and expire active events
+        still_active: list[WeatherEvent] = []
+        for ev in self._active:
+            self._apply(ev, psi, sig, shape)
+            ev.ticks_left -= 1
+            if ev.ticks_left > 0:
+                still_active.append(ev)
+        self._active = still_active
+
+        return events
+
+    @property
+    def active_events(self) -> list[WeatherEvent]:
+        return list(self._active)
+
+    # ── effect implementations ────────────────────────────────────────────
+
+    def _apply(
+        self,
+        ev:    WeatherEvent,
+        psi:   np.ndarray,
+        sig:   np.ndarray | None,
+        shape: tuple,
+    ) -> None:
+        if ev.kind == "eddy":
+            self._blob(psi, ev.center, ev.radius, +ev.strength, shape)
+
+        elif ev.kind == "drought":
+            self._blob(psi, ev.center, ev.radius, -ev.strength, shape)
+
+        elif ev.kind == "thermal_bloom":
+            # Strong injection — allows brief above-baseline Ψ patch
+            self._blob(psi, ev.center, ev.radius, +ev.strength, shape)
+
+        elif ev.kind == "signal_storm":
+            if sig is not None:
+                mask  = self._gauss(ev.center, ev.radius, shape)
+                noise = self._rng.uniform(
+                    -ev.strength, ev.strength, shape
+                ).astype(np.float32)
+                sig += noise * mask
+                np.clip(sig, -1.0, 1.0, out=sig)
+            # Mild Ψ disruption in affected region
+            jitter = float(self._rng.uniform(-0.04, 0.04))
+            self._blob(psi, ev.center, ev.radius, jitter, shape)
+
+        elif ev.kind == "cold_snap":
+            # Global Ψ attenuation — no spatial focus
+            psi *= max(0.0, 1.0 - ev.strength)
+            np.clip(psi, 0.0, 1.0, out=psi)
+
+    # ── spatial helpers ───────────────────────────────────────────────────
+
+    @staticmethod
+    def _gauss(center: np.ndarray, radius: float, shape: tuple) -> np.ndarray:
+        """Gaussian envelope centered at `center` with std ≈ `radius`."""
+        sz_z, sz_y, sz_x = shape
+        zg = np.arange(sz_z, dtype=np.float32)
+        yg = np.arange(sz_y, dtype=np.float32)
+        xg = np.arange(sz_x, dtype=np.float32)
+        # Toroidal distance per axis
+        dz = np.minimum(np.abs(zg - center[0]), sz_z - np.abs(zg - center[0]))
+        dy = np.minimum(np.abs(yg - center[1]), sz_y - np.abs(yg - center[1]))
+        dx = np.minimum(np.abs(xg - center[2]), sz_x - np.abs(xg - center[2]))
+        return np.exp(
+            -(dz[:, None, None]**2 + dy[None, :, None]**2 + dx[None, None, :]**2)
+            / (2.0 * max(radius, 0.1)**2)
+        ).astype(np.float32)
+
+    @classmethod
+    def _blob(
+        cls,
+        psi:    np.ndarray,
+        center: np.ndarray,
+        radius: float,
+        delta:  float,
+        shape:  tuple,
+    ) -> None:
+        """Add a Gaussian blob of magnitude `delta` and clip to [0, 1]."""
+        psi += delta * cls._gauss(center, radius, shape)
+        np.clip(psi, 0.0, 1.0, out=psi)

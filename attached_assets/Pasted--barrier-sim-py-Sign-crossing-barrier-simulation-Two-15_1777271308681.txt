@@ -1,0 +1,380 @@
+"""barrier_sim.py — Sign-crossing barrier simulation.
+
+Two 15-voxel-deep grids share a 30x30x30 volume:
+  - Grid A (z=0..13)  : positive dimension  [0, +1]
+  - Barrier (z=14..15): sign-flip zone      [~0]
+  - Grid B (z=16..29) : negative dimension  [-1, 0]
+
+When energy crosses the barrier its sign is flipped:
+  A(+) -> barrier -> negative -> feeds B
+  B(-) -> barrier -> positive -> feeds A
+
+Usage:
+  python barrier_sim.py            # animated live view
+  python barrier_sim.py --save     # save PNG snapshots only
+  python barrier_sim.py --steps 500 --cross 0.5
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+
+import matplotlib
+import numpy as np
+from scipy.ndimage import uniform_filter
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+
+# ── Simulation ────────────────────────────────────────────────────────────────
+
+def init_grid(seed: int = 42) -> np.ndarray:
+    """30x30x30 grid: A(+) top half, B(-) bottom half, barrier zeros in between."""
+    rng = np.random.default_rng(seed)
+    psi = np.zeros((30, 30, 30))
+    psi[0:14,  :, :] =  rng.uniform(0.4, 0.8, (14, 30, 30))
+    psi[16:30, :, :] = -rng.uniform(0.4, 0.8, (14, 30, 30))
+    return psi
+
+
+def step(psi: np.ndarray, rng: np.random.Generator,
+         alpha: float = 0.25,
+         noise: float = 0.003,
+         cross: float = 0.30) -> np.ndarray:
+    """One simulation tick with sign-crossing barrier at z=14..15."""
+    # Standard diffusion (reflect at edges — no toroidal bleed between A and B)
+    nbr = uniform_filter(psi, size=3, mode="reflect")
+    next_psi = psi + alpha * (nbr - psi)
+
+    # Sign-flip injection at barrier faces
+    a_face = psi[13, :, :].copy()   # last A voxel before barrier
+    b_face = psi[16, :, :].copy()   # first B voxel after barrier
+
+    next_psi[15, :, :] += -a_face * cross   # A(+) → negated → B side
+    next_psi[14, :, :] += -b_face * cross   # B(-) → negated → A side
+
+    # Barrier voxels held as neutral average of their neighbours
+    next_psi[14, :, :] = (next_psi[13, :, :] + next_psi[16, :, :]) * 0.5
+    next_psi[15, :, :] = (next_psi[14, :, :] + next_psi[16, :, :]) * 0.5
+
+    next_psi += rng.normal(0, noise, psi.shape)
+
+    # Symmetric self-negation: both dimensions invert themselves each tick
+    next_psi[0:14,  :, :] = -next_psi[0:14,  :, :]
+    next_psi[16:30, :, :] = -next_psi[16:30, :, :]
+
+    return np.clip(next_psi, -1.0, 1.0)
+
+
+def stats(psi: np.ndarray, t: int) -> dict:
+    return {
+        "t": t,
+        "A_mean": float(psi[0:13,  :, :].mean()),
+        "B_mean": float(psi[17:30, :, :].mean()),
+        "barrier_mean": float(psi[14:16, :, :].mean()),
+    }
+
+
+# ── Visualisation ─────────────────────────────────────────────────────────────
+
+def make_figure():
+    import matplotlib.pyplot as plt
+    fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+    fig.patch.set_facecolor("#0a0a0a")
+    titles = ["A interior  (z=7)", "XZ cross-section  (y=15)", "B interior  (z=22)"]
+    ims = []
+    for ax, title in zip(axes, titles):
+        im = ax.imshow(np.zeros((30, 30)), cmap="RdBu", vmin=-1, vmax=1,
+                       interpolation="nearest")
+        ax.set_title(title, color="white", fontsize=11)
+        ax.set_xticks([]); ax.set_yticks([])
+        ax.set_facecolor("#0a0a0a")
+        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04).ax.yaxis.set_tick_params(
+            color="white", labelcolor="white")
+        ims.append(im)
+    # Barrier lines on XZ panel
+    axes[1].axhline(13.5, color="yellow", lw=1.5, ls="--", alpha=0.8)
+    axes[1].axhline(15.5, color="yellow", lw=1.5, ls="--", alpha=0.8)
+    axes[1].text(1, 7,    "A (+)",   color="cyan",   fontsize=11, fontweight="bold")
+    axes[1].text(1, 14.5, "BARRIER", color="yellow", fontsize=9,  va="center")
+    axes[1].text(1, 23,   "B (−)",   color="tomato", fontsize=11, fontweight="bold")
+    suptitle = fig.suptitle("t=0  A=0.000  B=0.000", color="white", fontsize=12)
+    fig.tight_layout()
+    return fig, ims, suptitle
+
+
+def update_figure(psi, ims, suptitle, t):
+    ims[0].set_data(psi[7,  :, :])
+    ims[1].set_data(psi[:,  15, :])
+    ims[2].set_data(psi[22, :, :])
+    s = stats(psi, t)
+    suptitle.set_text(
+        f"Sign-Crossing Barrier  |  t={t:4d}  "
+        f"A={s['A_mean']:+.3f}  B={s['B_mean']:+.3f}"
+    )
+    return ims + [suptitle]
+
+
+# ── Snapshot export ───────────────────────────────────────────────────────────
+
+def save_snapshots(steps: int, cross: float, seed: int = 42) -> None:
+    import matplotlib.pyplot as plt
+
+    matplotlib.use("Agg")
+    rng = np.random.default_rng(seed)
+    psi = init_grid(seed)
+    marks = [0, 50, 200, 500, steps]
+    full_snaps: dict[int, np.ndarray] = {}
+
+    for t in range(steps + 1):
+        if t in marks:
+            full_snaps[t] = psi.copy()
+            s = stats(psi, t)
+            print(f"t={t:4d}  A={s['A_mean']:+.4f}  B={s['B_mean']:+.4f}")
+        if t < steps:
+            psi = step(psi, rng, cross=cross)
+
+    # XZ evolution strip
+    fig, axes = plt.subplots(len(marks), 1, figsize=(22, 4 * len(marks)))
+    fig.patch.set_facecolor("#0a0a0a")
+    for idx, t in enumerate(marks):
+        ax = axes[idx]
+        xz = full_snaps[t][:, 15, :]
+        im = ax.imshow(xz, cmap="RdBu", vmin=-1, vmax=1,
+                       interpolation="nearest", aspect="auto")
+        ax.axhline(13.5, color="yellow", lw=1.5, ls="--")
+        ax.axhline(15.5, color="yellow", lw=1.5, ls="--")
+        ax.set_ylabel(f"t={t}", color="white", fontsize=10)
+        ax.set_xticks([]); ax.set_yticks([])
+        ax.set_facecolor("#0a0a0a")
+        plt.colorbar(im, ax=ax, fraction=0.012, pad=0.01).ax.yaxis.set_tick_params(
+            color="white", labelcolor="white")
+    fig.suptitle("Sign-Crossing Barrier  |  XZ cross-section", color="white", fontsize=13)
+    fig.tight_layout()
+    fig.savefig("barrier_xz_evolution.png", dpi=110, facecolor="#0a0a0a")
+    print("Saved barrier_xz_evolution.png")
+
+    # 3-slice at final step
+    fig2, axes2 = plt.subplots(1, 3, figsize=(18, 6))
+    fig2.patch.set_facecolor("#0a0a0a")
+    snap = full_snaps[steps]
+    for ax, (data, title) in zip(axes2, [
+        (snap[7,  :, :], "A interior  z=7"),
+        (snap[:, 15, :], "XZ cross-section  y=15"),
+        (snap[22, :, :], "B interior  z=22"),
+    ]):
+        im = ax.imshow(data, cmap="RdBu", vmin=-1, vmax=1, interpolation="nearest")
+        ax.set_title(title, color="white", fontsize=11)
+        ax.set_xticks([]); ax.set_yticks([])
+        ax.set_facecolor("#0a0a0a")
+        plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04).ax.yaxis.set_tick_params(
+            color="white", labelcolor="white")
+    axes2[1].axhline(13.5, color="yellow", lw=2, ls="--")
+    axes2[1].axhline(15.5, color="yellow", lw=2, ls="--")
+    axes2[1].text(1, 7,    "A (+)",   color="cyan",   fontsize=12, fontweight="bold")
+    axes2[1].text(1, 14.5, "BARRIER", color="yellow", fontsize=10, va="center")
+    axes2[1].text(1, 23,   "B (−)",   color="tomato", fontsize=12, fontweight="bold")
+    fig2.suptitle(f"Sign-Crossing Barrier  |  t={steps}  |  3 slice views",
+                  color="white", fontsize=13)
+    fig2.tight_layout()
+    fig2.savefig("barrier_slices_final.png", dpi=110, facecolor="#0a0a0a")
+    print("Saved barrier_slices_final.png")
+
+
+# ── Live animation ────────────────────────────────────────────────────────────
+
+def run_live(steps: int, cross: float, seed: int = 42) -> None:
+    import matplotlib.pyplot as plt
+    from matplotlib import animation
+
+    matplotlib.use("TkAgg")
+
+    rng  = np.random.default_rng(seed)
+    psi  = init_grid(seed)
+    state = {"psi": psi, "t": 0}
+
+    fig, ims, suptitle = make_figure()
+
+    def _update(_frame):
+        state["psi"] = step(state["psi"], rng, cross=cross)
+        state["t"]  += 1
+        return update_figure(state["psi"], ims, suptitle, state["t"])
+
+    anim = animation.FuncAnimation(
+        fig, _update, frames=steps, interval=80, blit=False, repeat=False
+    )
+    plt.show()
+
+
+# ── Main-sim coupling ─────────────────────────────────────────────────────────
+
+class BarrierField:
+    """Drives the barrier simulation and exposes a spatial signal for the main engine.
+
+    The XZ cross-section (y=15) of the barrier field is normalized from [-1,1]
+    to [-0.5, 0.5] and broadcast to match the main grid's shape. The engine adds
+    this as a weak additive bias each tick, so the barrier's oscillating polarity
+    directly perturbs the main Ψ field.
+    """
+
+    def __init__(self, cross: float = 0.30, seed: int = 42,
+                 flip_dwell: int = 5) -> None:
+        self._rng = np.random.default_rng(seed)
+        self.psi = init_grid(seed)
+        self.cross = cross
+        self.t = 0
+        self._a_history: list[float] = []
+        self._flip_dwell = flip_dwell  # min ticks on one side before flip counts
+        self._last_flip_t: int = -flip_dwell
+
+    def tick(self) -> None:
+        self.psi = step(self.psi, self._rng, cross=self.cross)
+        self.t += 1
+        self._a_history.append(float(self.psi[0:13, :, :].mean()))
+        if len(self._a_history) > self._flip_dwell * 2:
+            self._a_history = self._a_history[-(self._flip_dwell * 2):]
+
+    def check_polarity_flip(self) -> bool:
+        """True when A_mean sign just changed after dwelling on one side for flip_dwell ticks."""
+        d = self._flip_dwell
+        if len(self._a_history) < d + 1:
+            return False
+        if self.t - self._last_flip_t < d:
+            return False
+        prev_sign = self._a_history[-(d + 1)] >= 0
+        cur_sign  = self._a_history[-1] >= 0
+        if prev_sign != cur_sign:
+            self._last_flip_t = self.t
+            return True
+        return False
+
+    def signal(self, shape: tuple) -> np.ndarray:
+        """Return a [-0.5, 0.5] array matching shape, derived from the XZ cross-section."""
+        xz = self.psi[:, 15, :]  # (30, 30) in [-1, 1]
+        if shape == (30, 30, 30):
+            out = np.broadcast_to(xz[:, np.newaxis, :], shape).copy()
+        else:
+            from scipy.ndimage import zoom
+            vol = np.broadcast_to(xz[:, np.newaxis, :], (30, 30, 30)).copy()
+            factors = (shape[0] / 30, shape[1] / 30, shape[2] / 30)
+            out = zoom(vol, factors, order=1)
+        return out * 0.5
+
+
+# ── Combined live visualization ───────────────────────────────────────────────
+
+def run_coupled_viz(steps: int = 1000, cross: float = 0.30, seed: int = 42,
+                    coupling: float = 0.05) -> None:
+    """Live 4-panel view: barrier (3 slices) + coupled main Ψ mid-Z slice."""
+    import matplotlib.pyplot as plt
+    from matplotlib import animation
+    from grid import Grid
+    from phi import DiffusionRule
+    from beta import NoiseLayer
+    from omega import Memory
+
+    matplotlib.use("TkAgg")
+
+    # Barrier state
+    barrier = BarrierField(cross=cross, seed=seed)
+
+    # Minimal main-sim state (no full engine overhead for viz)
+    main_grid = Grid(shape=(16, 16, 16), seed=seed)
+    rule = DiffusionRule()
+    noise = NoiseLayer(scale=0.015, seed=seed)
+    memory = Memory(capacity=16)
+
+    fig, axes = plt.subplots(1, 4, figsize=(22, 6))
+    fig.patch.set_facecolor("#0a0a0a")
+
+    titles = ["Barrier A  (z=7)", "Barrier XZ  (y=15)", "Barrier B  (z=22)", "Main Ψ  mid-Z"]
+    ims = []
+    for ax, title in zip(axes, titles):
+        cmap = "RdBu" if "Barrier" in title else "viridis"
+        vmin, vmax = (-1, 1) if "Barrier" in title else (0, 1)
+        im = ax.imshow(np.zeros((16, 16)), cmap=cmap, vmin=vmin, vmax=vmax,
+                       interpolation="nearest")
+        ax.set_title(title, color="white", fontsize=10)
+        ax.set_xticks([]); ax.set_yticks([])
+        ax.set_facecolor("#0a0a0a")
+        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04).ax.yaxis.set_tick_params(
+            color="white", labelcolor="white")
+        ims.append(im)
+
+    # Barrier lines on XZ panel
+    axes[1].axhline(13.5, color="yellow", lw=1.5, ls="--", alpha=0.8)
+    axes[1].axhline(15.5, color="yellow", lw=1.5, ls="--", alpha=0.8)
+
+    suptitle = fig.suptitle("t=0", color="white", fontsize=12)
+    fig.tight_layout()
+
+    state = {"t": 0}
+
+    def _update(_frame):
+        t = state["t"]
+
+        # Bidirectional: main grid mean → barrier cross
+        barrier.cross = float(np.clip(0.15 + 0.45 * main_grid.psi.mean(), 0.15, 0.60))
+        barrier.tick()
+
+        # Inject barrier signal into main grid
+        snaps = memory.snapshots()
+        next_psi = rule.apply(main_grid, snaps)
+        next_psi = noise.apply(next_psi)
+        next_psi = np.clip(next_psi + coupling * barrier.signal(main_grid.shape), 0.0, 1.0)
+        memory.store(main_grid.psi)
+        main_grid.set_state(next_psi)
+
+        # Update panels — resize barrier slices to 16x16 for display
+        from scipy.ndimage import zoom
+        def _resize(arr):
+            return zoom(arr, (16/arr.shape[0], 16/arr.shape[1]), order=1)
+
+        ims[0].set_data(_resize(barrier.psi[7,  :, :]))
+        ims[1].set_data(_resize(barrier.psi[:, 15, :]))
+        ims[2].set_data(_resize(barrier.psi[22, :, :]))
+        ims[3].set_data(main_grid.psi[main_grid.shape[0] // 2])
+
+        s = stats(barrier.psi, t)
+        flip = barrier.check_polarity_flip()
+        flip_marker = "  *** FLIP ***" if flip else ""
+        suptitle.set_text(
+            f"t={t:4d}  barrier A={s['A_mean']:+.3f}  B={s['B_mean']:+.3f}"
+            f"  cross={barrier.cross:.3f}  main_mean={main_grid.psi.mean():.3f}"
+            f"{flip_marker}"
+        )
+        state["t"] += 1
+        return ims + [suptitle]
+
+    anim = animation.FuncAnimation(
+        fig, _update, frames=steps, interval=80, blit=False, repeat=False
+    )
+    plt.show()
+
+
+# ── Entry point ───────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Sign-crossing barrier simulation")
+    parser.add_argument("--steps", type=int, default=1000)
+    parser.add_argument("--cross", type=float, default=0.30,
+                        help="Cross-barrier injection strength (0..1)")
+    parser.add_argument("--seed",  type=int, default=42)
+    parser.add_argument("--save",    action="store_true",
+                        help="Save PNG snapshots instead of live view")
+    parser.add_argument("--coupled", action="store_true",
+                        help="4-panel coupled view: barrier + main Psi")
+    parser.add_argument("--coupling", type=float, default=0.05,
+                        help="Barrier-to-main injection strength (coupled mode)")
+    args = parser.parse_args()
+
+    if args.save:
+        save_snapshots(steps=args.steps, cross=args.cross, seed=args.seed)
+    elif args.coupled:
+        run_coupled_viz(steps=args.steps, cross=args.cross, seed=args.seed,
+                        coupling=args.coupling)
+    else:
+        run_live(steps=args.steps, cross=args.cross, seed=args.seed)

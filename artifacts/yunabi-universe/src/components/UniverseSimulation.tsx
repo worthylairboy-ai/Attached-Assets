@@ -3,8 +3,13 @@ import * as THREE from "three";
 import {
   createWorld, tickWorld, worldStats, serializeWorld, reviveWorld,
   unidx as agentUnidx, MAX_AGENTS,
-  type World, type SavedWorld,
 } from "../simulation/agents";
+import type { World, SavedWorld } from "../simulation/agents";
+import {
+  createBarrier, tickBarrier, barrierStats, barrierSignal, barrierXZSlice,
+  serializeBarrier, reviveBarrier, BS, BARRIER_A_END, BARRIER_B_START,
+} from "../simulation/barrier";
+import type { BarrierField, SavedBarrier } from "../simulation/barrier";
 
 // ===================== CONSTANTS =====================
 const S = 6;
@@ -346,6 +351,7 @@ interface SavedSession {
   history: number[];
   stats: VisStats;
   world?: SavedWorld;
+  barrier?: SavedBarrier;
 }
 
 interface DiscoveredLaw {
@@ -647,6 +653,8 @@ interface VisStats {
   groupRatio?: number; armsRace?: boolean; seasonFactor?: number;
   worldTick?: number;
   events?: { t: number; type: string; description: string }[];
+  // Sign-crossing barrier
+  barrierAMean?: number; barrierBMean?: number; barrierCross?: number; barrierFlips?: number;
 }
 
 function Pill({ label, value, color = "text-gray-100" }: { label: string; value: string; color?: string }) {
@@ -696,6 +704,8 @@ export default function UniverseSimulation() {
   const revivalsRef = useRef(0);
   const worldRef = useRef<World | null>(null);
   const latticeAbsRef = useRef<Float32Array>(new Float32Array(N));
+  const barrierRef = useRef<BarrierField | null>(null);
+  const barrierCanvasRef = useRef<HTMLCanvasElement>(null);
 
   const [running, setRunning] = useState(true);
   const [showLibrary, setShowLibrary] = useState(false);
@@ -735,6 +745,7 @@ export default function UniverseSimulation() {
       bestSigRef.current = savedSession.stats.sig;
       revivalsRef.current = savedSession.stats.revivals ?? 0;
       worldRef.current = savedSession.world ? reviveWorld(savedSession.world) : createWorld();
+      barrierRef.current = savedSession.barrier ? reviveBarrier(savedSession.barrier) : createBarrier();
       setStats(savedSession.stats);
     } else {
       const savedLib = loadLegacy();
@@ -750,6 +761,7 @@ export default function UniverseSimulation() {
       tickRef.current = 0;
       genRef.current = 0;
       worldRef.current = createWorld();
+      barrierRef.current = createBarrier();
       setStats(s => ({
         ...s,
         universe: 1,
@@ -852,6 +864,33 @@ export default function UniverseSimulation() {
           tickWorld(worldRef.current, lat);
         }
 
+        // ── Sign-crossing barrier: bidirectional coupling with main Ψ ──
+        if (barrierRef.current) {
+          const cf = combinedRef.current;
+          // Compute main mean for cross modulation
+          let mSum = 0;
+          for (let i = 0; i < N; i++) mSum += cf[i];
+          const mainMean = mSum / N;
+          const flipped = tickBarrier(barrierRef.current, mainMean);
+
+          // Inject barrier signal as weak additive bias into the main combined field
+          const sig = barrierSignal(barrierRef.current, S);
+          const COUPLING = 0.04;
+          for (let i = 0; i < N; i++) {
+            cf[i] = Math.max(-1, Math.min(1, cf[i] + COUPLING * sig[i]));
+          }
+
+          // Polarity-flip events surface in the evolutionary log
+          if (flipped && worldRef.current) {
+            const w = worldRef.current;
+            const desc = barrierRef.current.aHistory[barrierRef.current.aHistory.length - 1] >= 0
+              ? "Barrier polarity → A(+) dominant"
+              : "Barrier polarity → B(−) dominant";
+            w.events.push({ t: w.tick, type: "polarity-flip", description: desc });
+            if (w.events.length > 60) w.events.shift();
+          }
+        }
+
         if (!dragRef.current.active) rotYRef.current += 0.005;
 
         const ctx = threeRef.current;
@@ -884,6 +923,17 @@ export default function UniverseSimulation() {
             lawCount: confirmedLaws, sig: m.sig,
             revivals: revivalsRef.current,
             ...(worldRef.current ? worldStats(worldRef.current) : {}),
+            ...((): Partial<VisStats> => {
+              const br = barrierRef.current;
+              if (!br) return {};
+              const bs = barrierStats(br);
+              return {
+                barrierAMean: bs.aMean,
+                barrierBMean: bs.bMean,
+                barrierCross: br.cross,
+                barrierFlips: br.flipCount,
+              };
+            })(),
           }));
         }
         if (sessionLoaded && tickRef.current % 10 === 0) {
@@ -911,6 +961,7 @@ export default function UniverseSimulation() {
               revivals: revivalsRef.current,
             },
             world: worldRef.current ? serializeWorld(worldRef.current) : undefined,
+            barrier: barrierRef.current ? serializeBarrier(barrierRef.current) : undefined,
           });
         }
       } else {
@@ -922,6 +973,50 @@ export default function UniverseSimulation() {
     };
     frameRef.current = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(frameRef.current);
+  }, []);
+
+  // Render the barrier XZ slice into its small overlay canvas
+  useEffect(() => {
+    let raf = 0;
+    const draw = () => {
+      const cv = barrierCanvasRef.current;
+      const br = barrierRef.current;
+      if (cv && br) {
+        const cctx = cv.getContext("2d");
+        if (cctx) {
+          const slice = barrierXZSlice(br); // BS x BS, [-1, +1]
+          const W = cv.width, H = cv.height;
+          const cellW = W / BS, cellH = H / BS;
+          cctx.fillStyle = "#02020f";
+          cctx.fillRect(0, 0, W, H);
+          for (let x = 0; x < BS; x++) {
+            for (let z = 0; z < BS; z++) {
+              const v = slice[x * BS + z];
+              const intensity = Math.min(1, Math.abs(v));
+              const bright = Math.floor(60 + intensity * 195);
+              cctx.fillStyle = v >= 0
+                ? `rgb(${Math.floor(bright * 0.25)}, ${Math.floor(bright * 0.55)}, ${bright})`
+                : `rgb(${bright}, ${Math.floor(bright * 0.3)}, ${Math.floor(bright * 0.35)})`;
+              cctx.fillRect(z * cellW, x * cellH, Math.ceil(cellW), Math.ceil(cellH));
+            }
+          }
+          // Yellow dashed barrier band lines
+          cctx.strokeStyle = "rgba(250, 204, 21, 0.85)";
+          cctx.lineWidth = 1;
+          cctx.setLineDash([3, 2]);
+          const yTop = BARRIER_A_END * cellH;
+          const yBot = BARRIER_B_START * cellH;
+          cctx.beginPath();
+          cctx.moveTo(0, yTop); cctx.lineTo(W, yTop);
+          cctx.moveTo(0, yBot); cctx.lineTo(W, yBot);
+          cctx.stroke();
+          cctx.setLineDash([]);
+        }
+      }
+      raf = requestAnimationFrame(draw);
+    };
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
   }, []);
 
   const togglePause = useCallback(() => { runningRef.current = !runningRef.current; setRunning(r => !r); }, []);
@@ -1023,6 +1118,29 @@ export default function UniverseSimulation() {
           <Pill label={stats.armsRace ? "Red Queen 🔥" : "Group Sel."} value={`${((stats.groupRatio ?? 0) * 100).toFixed(0)}%`} color={stats.armsRace ? "text-rose-400" : "text-cyan-300"} />
         </div>
 
+        {/* Sign-crossing barrier */}
+        <div className="mt-3 p-3 bg-gray-900/60 border border-gray-800 rounded-lg flex flex-col sm:flex-row items-center gap-3">
+          <div className="flex flex-col items-center">
+            <div className="text-[10px] text-gray-500 uppercase tracking-wider mb-1">Sign-Crossing Barrier · XZ slice</div>
+            <canvas
+              ref={barrierCanvasRef}
+              width={140} height={140}
+              className="rounded border border-gray-800"
+            />
+            <div className="flex gap-3 text-[9px] font-mono mt-1">
+              <span className="text-cyan-400">A(+)</span>
+              <span className="text-yellow-400">barrier</span>
+              <span className="text-rose-400">B(−)</span>
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2 flex-1 w-full">
+            <Pill label="A mean"      value={(stats.barrierAMean ?? 0).toFixed(3)}                          color={(stats.barrierAMean ?? 0) >= 0 ? "text-cyan-300" : "text-rose-300"} />
+            <Pill label="B mean"      value={(stats.barrierBMean ?? 0).toFixed(3)}                          color={(stats.barrierBMean ?? 0) >= 0 ? "text-cyan-300" : "text-rose-300"} />
+            <Pill label="Cross"       value={(stats.barrierCross ?? 0).toFixed(3)}                          color="text-yellow-300" />
+            <Pill label="Polarity ⇋"  value={String(stats.barrierFlips ?? 0)}                                color="text-fuchsia-300" />
+          </div>
+        </div>
+
         {/* Event log */}
         {(stats.events?.length ?? 0) > 0 && (
           <div className="mt-3 p-2 bg-gray-900/60 border border-gray-800 rounded-lg max-h-24 overflow-y-auto">
@@ -1039,6 +1157,7 @@ export default function UniverseSimulation() {
                     e.type === "heatwave" ? "text-orange-400" :
                     e.type === "ice-age" ? "text-blue-400" :
                     e.type === "fertility-bloom" ? "text-lime-400" :
+                    e.type === "polarity-flip" ? "text-fuchsia-400" :
                     "text-amber-400"
                   }>{e.type}</span>
                   <span className="text-gray-400 truncate">{e.description}</span>
