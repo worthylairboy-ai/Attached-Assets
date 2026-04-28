@@ -23,13 +23,13 @@ interface ParamRange {
   radius: [number, number];
 }
 
-// Tuned for the S=40 lattice (close to original 32³ grid scale)
+// Tuned for the S=16 lattice
 const PARAMS: Record<WeatherKind, ParamRange> = {
-  eddy:          { duration: [10, 25], strength: [0.08, 0.25], radius: [4.0,  8.0] },
-  drought:       { duration: [15, 35], strength: [0.10, 0.35], radius: [6.0, 12.0] },
-  thermal_bloom: { duration: [5,  15], strength: [0.15, 0.45], radius: [4.0,  9.0] },
-  signal_storm:  { duration: [8,  18], strength: [0.25, 0.65], radius: [6.0, 12.0] },
-  cold_snap:     { duration: [12, 25], strength: [0.04, 0.18], radius: [12.0, 20.0] },
+  eddy:          { duration: [10, 25], strength: [0.08, 0.25], radius: [1.6, 3.2] },
+  drought:       { duration: [15, 35], strength: [0.10, 0.35], radius: [2.4, 4.8] },
+  thermal_bloom: { duration: [5,  15], strength: [0.15, 0.45], radius: [1.6, 3.6] },
+  signal_storm:  { duration: [8,  18], strength: [0.25, 0.65], radius: [2.4, 4.8] },
+  cold_snap:     { duration: [12, 25], strength: [0.04, 0.18], radius: [4.8, 8.0] },
 };
 
 const KINDS: WeatherKind[] = ["eddy", "drought", "thermal_bloom", "signal_storm", "cold_snap"];

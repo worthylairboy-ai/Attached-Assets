@@ -21,7 +21,7 @@ import {
 import type { PatternDetector, SavedPatterns } from "../simulation/patterns";
 
 // ===================== CONSTANTS =====================
-const S = 40;
+const S = 16;
 const N = S * S * S;
 const NUM_OBS = 2;
 const POP_SIZE = 4;

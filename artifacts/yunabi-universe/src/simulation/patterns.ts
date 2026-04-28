@@ -11,7 +11,7 @@
 
 const ALIVE_THRESH = 0.50;        // |combined| > this counts as alive
 const STABLE_MIN_AGE = 3;         // ticks alive before "stably alive"
-const NEW_CELL_THRESH = 30;       // newly-stable cells per tick to fire NEW
+const NEW_CELL_THRESH = 8;        // newly-stable cells per tick to fire NEW
 const IRRED_MILESTONES = [30, 60, 100, 150, 200];
 
 export interface PatternDetector {
