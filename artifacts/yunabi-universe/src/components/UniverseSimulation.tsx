@@ -21,7 +21,7 @@ import {
 import type { PatternDetector, SavedPatterns } from "../simulation/patterns";
 
 // ===================== CONSTANTS =====================
-const S = 6;
+const S = 40;
 const N = S * S * S;
 const NUM_OBS = 2;
 const POP_SIZE = 4;
@@ -346,6 +346,7 @@ interface SavedSubLat {
 }
 
 interface SavedSession {
+  latticeSize?: number;
   universeRef: number;
   tickRef: number;
   genRef: number;
@@ -442,7 +443,8 @@ function updateScene(ctx: ThreeCtx, state: Float32Array, rotY: number, world: Wo
     const v = state[i];
     const abs = Math.abs(v);
     const intensity = Math.min(1, abs / 8);
-    const s = 0.05 + intensity * 0.82;
+    // Hide quiescent cells so the cube isn't a solid opaque block at large S.
+    const s = intensity < 0.04 ? 0 : 0.18 + intensity * 0.72;
     const xi = Math.floor(i / (S * S));
     const yi = Math.floor((i % (S * S)) / S);
     const zi = i % S;
@@ -506,8 +508,9 @@ function buildThreeCtx(canvas: HTMLCanvasElement): ThreeCtx | null {
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x02020f);
-    const camera = new THREE.PerspectiveCamera(52, W / H, 0.1, 100);
-    camera.position.set(11, 8, 11);
+    const camDist = Math.max(11, S * 1.3);
+    const camera = new THREE.PerspectiveCamera(52, W / H, 0.1, Math.max(100, S * 6));
+    camera.position.set(camDist, camDist * 0.72, camDist);
     camera.lookAt(0, 0, 0);
     scene.add(new THREE.AmbientLight(0xffffff, 6));
     const sun = new THREE.DirectionalLight(0xfff8f0, 5); sun.position.set(8, 12, 6); scene.add(sun);
@@ -744,7 +747,15 @@ export default function UniverseSimulation() {
   });
 
   useEffect(() => {
-    const savedSession = loadSession();
+    const rawSaved = loadSession();
+    // If the lattice size changed (e.g. user bumped S), the saved arrays are
+    // a different shape and would crash restore. Discard mismatched saves.
+    const savedSession = (rawSaved && (rawSaved.latticeSize ?? 6) === S && rawSaved.combined?.length === N)
+      ? rawSaved
+      : null;
+    if (rawSaved && !savedSession) {
+      try { localStorage.removeItem(SESSION_KEY); } catch {}
+    }
     if (savedSession) {
       universeRef.current = savedSession.universeRef;
       tickRef.current = savedSession.tickRef;
@@ -1006,6 +1017,7 @@ export default function UniverseSimulation() {
         if (sessionLoaded && tickRef.current % 10 === 0) {
           const confirmedLaws = discoveredLawsRef.current.filter(l => l.matchCount >= LAW_MATCHES).length;
           saveSession({
+            latticeSize: S,
             universeRef: universeRef.current,
             tickRef: tickRef.current,
             genRef: genRef.current,

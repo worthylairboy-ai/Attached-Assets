@@ -4,11 +4,11 @@
 // pathogens, territory marking, formal speciation, Red Queen tracking,
 // group selection (Price decomposition), neural brains, macro-evolution events.
 
-export const S = 6;
+export const S = 40;
 export const N = S * S * S;
 
-export const MAX_AGENTS = 80;
-export const INITIAL_AGENTS = 24;
+export const MAX_AGENTS = 400;
+export const INITIAL_AGENTS = 120;
 
 export const BUILD_EFFICIENCY = 0.12;
 export const BUILD_COST_RATIO = 0.40;
