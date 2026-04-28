@@ -731,6 +731,10 @@ export default function UniverseSimulation() {
   const patternsRef = useRef<PatternDetector | null>(null);
 
   const [running, setRunning] = useState(true);
+  const [showIntro, setShowIntro] = useState(() => {
+    try { return localStorage.getItem("yunabi_seen_intro_v1") !== "1"; } catch { return true; }
+  });
+  const [copied, setCopied] = useState(false);
   const [showLibrary, setShowLibrary] = useState(false);
   const [showPresets, setShowPresets] = useState(false);
   const [showLaws, setShowLaws] = useState(false);
@@ -1129,8 +1133,22 @@ export default function UniverseSimulation() {
       <div className="w-full max-w-2xl">
         <div className="mb-3 text-center">
           <h1 className="text-xl font-bold tracking-wide text-gray-100">Yunabi Discovery Engine</h1>
-          <p className="text-xs text-gray-500 mt-0.5">spatial locality · Ω memory · causal propagation · invariant law detection</p>
+          <p className="text-xs text-gray-400 mt-0.5">A tiny universe that <span className="text-emerald-300">evolves its own physics</span>, <span className="text-sky-300">grows life inside itself</span>, and <span className="text-amber-300">never resets</span>.</p>
         </div>
+
+        {showIntro && (
+          <div className="mb-3 p-3 bg-gradient-to-br from-violet-950/60 to-emerald-950/40 border border-violet-800/60 rounded-lg text-xs text-gray-300 leading-relaxed relative">
+            <button
+              onClick={() => { setShowIntro(false); try { localStorage.setItem("yunabi_seen_intro_v1", "1"); } catch {} }}
+              className="absolute top-1.5 right-2 text-gray-500 hover:text-gray-200 text-base leading-none"
+              aria-label="Dismiss"
+            >×</button>
+            <div className="font-semibold text-violet-200 mb-1">What am I looking at?</div>
+            A {S}×{S}×{S} cube of cells running a self-discovered physics formula (the <span className="font-mono text-purple-300">φ(x)</span> below the canvas).
+            The colored dots are autonomous agents with 13-gene genomes — they live, mutate, speciate, and feed on the field.
+            Weather, plagues, and a parallel "barrier" universe perturb everything. Nothing here was scripted; it's all emergent. Just watch — or scroll down to see what it's discovered.
+          </div>
+        )}
 
         {/* Canvas */}
         <div className="relative w-full rounded-xl overflow-hidden border border-gray-800 shadow-2xl" style={{ aspectRatio: "1 / 1" }}>
@@ -1164,10 +1182,30 @@ export default function UniverseSimulation() {
             drag to rotate
           </div>
 
-          <div className="absolute bottom-3 left-0 right-0 flex justify-center px-4">
-            <div className="bg-black/65 border border-purple-900/60 rounded-lg px-3 py-1 text-xs font-mono text-purple-300 max-w-full truncate">
+          <div className="absolute bottom-3 left-0 right-0 flex justify-center items-center gap-2 px-4">
+            <div className="bg-black/65 border border-purple-900/60 rounded-lg px-3 py-1 text-xs font-mono text-purple-300 max-w-full truncate flex-shrink min-w-0">
               φ(x) = {stats.phiFormula}
             </div>
+            <button
+              onClick={() => {
+                const summary =
+                  `Yunabi Universe #${stats.universe} · Gen ${stats.generation} · Tick ${tickRef.current}\n` +
+                  `φ(x) = ${stats.phiFormula}\n` +
+                  `Fitness ${(stats.fitness*100).toFixed(1)}%  ·  Complexity ${(stats.complexity*100).toFixed(1)}%  ·  Stability ${(stats.sig.stability*100).toFixed(1)}%\n` +
+                  `Population ${stats.pop ?? 0}  ·  Species ${stats.speciesAlive ?? 0}  ·  Clades ${stats.cladesAlive ?? 0}  ·  Confirmed laws ${stats.lawCount}\n` +
+                  `Stable cells ${stats.stableCells ?? 0}  ·  Oldest age ${stats.oldestAge ?? 0}\n` +
+                  `→ yunabi.app`;
+                try {
+                  navigator.clipboard.writeText(summary);
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1800);
+                } catch {}
+              }}
+              className="bg-black/65 border border-purple-900/60 hover:border-purple-600 rounded-lg px-2 py-1 text-xs text-purple-300 hover:text-purple-100 font-mono whitespace-nowrap shrink-0 transition-all"
+              title="Copy this universe's signature to clipboard"
+            >
+              {copied ? "✓ Copied" : "📋 Share"}
+            </button>
           </div>
         </div>
 
