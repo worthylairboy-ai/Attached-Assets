@@ -450,13 +450,16 @@ function updateScene(ctx: ThreeCtx, state: Float32Array, rotY: number, world: Wo
     _scale.set(s, s, s);
     _mat.compose(_pos, _quat, _scale);
     mesh.setMatrixAt(i, _mat);
-    if (v > 0) {
-      _color.setHSL(0.02 - intensity * 0.02, 1.0, 0.40 + intensity * 0.40);
-    } else if (abs > 0.15) {
-      _color.setHSL(0.62 + intensity * 0.04, 1.0, 0.38 + intensity * 0.40);
-    } else {
-      _color.setRGB(0.15, 0.15, 0.22);
-    }
+    // Unique per-cell hue from (x,y,z): each axis contributes via golden-ratio
+    // jitter so neighbors differ visibly. Sign biases hue (warm vs cool),
+    // magnitude controls saturation + lightness. Even "dead" cells stay
+    // visually distinct instead of collapsing to one dark blob.
+    const baseHue = ((xi * 0.27 + yi * 0.41 + zi * 0.17) % 1 + 1) % 1;
+    const signBias = v > 0 ? 0.02 : 0.62;
+    const hue = (baseHue * (1 - intensity * 0.7) + signBias * (intensity * 0.7)) % 1;
+    const sat = 0.55 + intensity * 0.45;
+    const light = 0.32 + intensity * 0.45;
+    _color.setHSL(hue, sat, light);
     mesh.setColorAt(i, _color);
   }
   mesh.instanceMatrix.needsUpdate = true;
