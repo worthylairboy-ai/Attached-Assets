@@ -1,11 +1,6 @@
 import { useRef, useEffect, useState, useCallback } from "react";
 import * as THREE from "three";
 import {
-  createWorld, tickWorld, worldStats, serializeWorld, reviveWorld,
-  unidx as agentUnidx, MAX_AGENTS,
-} from "../simulation/agents";
-import type { World, SavedWorld } from "../simulation/agents";
-import {
   createBarrier, tickBarrier, barrierStats, barrierSignal, barrierXZSlice,
   serializeBarrier, reviveBarrier, BS, BARRIER_A_END, BARRIER_B_START,
 } from "../simulation/barrier";
@@ -360,7 +355,6 @@ interface SavedSession {
   laws: DiscoveredLaw[];
   history: number[];
   stats: VisStats;
-  world?: SavedWorld;
   barrier?: SavedBarrier;
   weather?: SavedWeather;
   patterns?: SavedPatterns;
@@ -427,7 +421,6 @@ interface ThreeCtx {
   scene: THREE.Scene;
   camera: THREE.PerspectiveCamera;
   mesh: THREE.InstancedMesh;
-  agentMesh: THREE.InstancedMesh;
   pivot: THREE.Group;
 }
 
@@ -437,13 +430,12 @@ const _pos = new THREE.Vector3();
 const _quat = new THREE.Quaternion();
 const _scale = new THREE.Vector3();
 
-function updateScene(ctx: ThreeCtx, state: Float32Array, rotY: number, world: World | null) {
-  const { mesh, agentMesh, pivot, renderer, scene, camera } = ctx;
+function updateScene(ctx: ThreeCtx, state: Float32Array, rotY: number) {
+  const { mesh, pivot, renderer, scene, camera } = ctx;
   for (let i = 0; i < N; i++) {
     const v = state[i];
     const abs = Math.abs(v);
     const intensity = Math.min(1, abs / 8);
-    // Hide quiescent cells so the cube isn't a solid opaque block at large S.
     const s = intensity < 0.04 ? 0 : 0.18 + intensity * 0.72;
     const xi = Math.floor(i / (S * S));
     const yi = Math.floor((i % (S * S)) / S);
@@ -452,10 +444,6 @@ function updateScene(ctx: ThreeCtx, state: Float32Array, rotY: number, world: Wo
     _scale.set(s, s, s);
     _mat.compose(_pos, _quat, _scale);
     mesh.setMatrixAt(i, _mat);
-    // Unique per-cell hue from (x,y,z): each axis contributes via golden-ratio
-    // jitter so neighbors differ visibly. Sign biases hue (warm vs cool),
-    // magnitude controls saturation + lightness. Even "dead" cells stay
-    // visually distinct instead of collapsing to one dark blob.
     const baseHue = ((xi * 0.27 + yi * 0.41 + zi * 0.17) % 1 + 1) % 1;
     const signBias = v > 0 ? 0.02 : 0.62;
     const hue = (baseHue * (1 - intensity * 0.7) + signBias * (intensity * 0.7)) % 1;
@@ -466,35 +454,6 @@ function updateScene(ctx: ThreeCtx, state: Float32Array, rotY: number, world: Wo
   }
   mesh.instanceMatrix.needsUpdate = true;
   if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-
-  // Agent rendering: small spheres above lattice cells, colored by clade
-  if (world) {
-    const drawn = Math.min(world.agents.length, MAX_AGENTS);
-    for (let i = 0; i < drawn; i++) {
-      const a = world.agents[i];
-      const [ax, ay, az] = agentUnidx(a.pos);
-      // Slight per-agent offset within cell for visibility when stacked
-      const ox = ((a.id * 0.137) % 1 - 0.5) * 0.35;
-      const oy = ((a.id * 0.241) % 1 - 0.5) * 0.35;
-      const oz = ((a.id * 0.353) % 1 - 0.5) * 0.35;
-      _pos.set(ax - OFFSET + ox, ay - OFFSET + oy + 0.55, az - OFFSET + oz);
-      const sz = 0.18 + Math.min(0.32, a.energy * 0.04);
-      _scale.set(sz, sz, sz);
-      _mat.compose(_pos, _quat, _scale);
-      agentMesh.setMatrixAt(i, _mat);
-      const col = world.cladeColors.get(a.cladeId) ?? [1, 1, 1];
-      _color.setRGB(col[0], col[1], col[2]);
-      agentMesh.setColorAt(i, _color);
-    }
-    // Hide unused instances
-    _scale.set(0, 0, 0);
-    _pos.set(0, 0, 0);
-    _mat.compose(_pos, _quat, _scale);
-    for (let i = drawn; i < MAX_AGENTS; i++) agentMesh.setMatrixAt(i, _mat);
-    agentMesh.instanceMatrix.needsUpdate = true;
-    if (agentMesh.instanceColor) agentMesh.instanceColor.needsUpdate = true;
-  }
-
   pivot.rotation.y = rotY;
   pivot.rotation.x = 0.28;
   renderer.render(scene, camera);
@@ -527,21 +486,15 @@ function buildThreeCtx(canvas: HTMLCanvasElement): ThreeCtx | null {
       mesh.setMatrixAt(i, _mat);
     }
     mesh.instanceMatrix.needsUpdate = true;
-    // Agent layer: small spheres
-    const agentGeo = new THREE.SphereGeometry(1, 12, 10);
-    const agentMat = new THREE.MeshStandardMaterial({ roughness: 0.45, metalness: 0.15, vertexColors: true, emissive: 0x111111 });
-    const agentMesh = new THREE.InstancedMesh(agentGeo, agentMat, MAX_AGENTS);
-    agentMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     const pivot = new THREE.Group();
     pivot.add(mesh);
-    pivot.add(agentMesh);
     scene.add(pivot);
-    return { renderer, scene, camera, mesh, agentMesh, pivot };
+    return { renderer, scene, camera, mesh, pivot };
   } catch { return null; }
 }
 
 // ===================== 2D ISOMETRIC FALLBACK =====================
-function drawLattice2D(canvas: HTMLCanvasElement, state: Float32Array, world: World | null) {
+function drawLattice2D(canvas: HTMLCanvasElement, state: Float32Array) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   ctx.fillStyle = "#02020f";
@@ -563,40 +516,15 @@ function drawLattice2D(canvas: HTMLCanvasElement, state: Float32Array, world: Wo
     const intensity = Math.min(1, Math.abs(val) / 5);
     const alpha = 0.5 + intensity * 0.5;
     const bright = Math.floor(120 + intensity * 135);
+    const baseHue = ((ix * 0.27 + iy * 0.41 + iz * 0.17) % 1 + 1) % 1;
+    const h = Math.floor((baseHue * 360 + (val > 0 ? 0 : 180)) % 360);
     ctx.beginPath();
     ctx.moveTo(px, py - TH * 0.5); ctx.lineTo(px + TW * 0.88, py);
     ctx.lineTo(px, py + TH * 0.5); ctx.lineTo(px - TW * 0.88, py);
     ctx.closePath();
-    ctx.fillStyle = val > 0
-      ? `rgba(${bright},${Math.floor(bright * 0.22)},${Math.floor(bright * 0.15)},${alpha})`
-      : `rgba(${Math.floor(bright * 0.15)},${Math.floor(bright * 0.28)},${bright},${alpha})`;
+    ctx.fillStyle = `hsla(${h},${Math.floor(55 + intensity * 45)}%,${Math.floor(32 + intensity * 45)}%,${alpha})`;
     ctx.fill();
-    ctx.strokeStyle = "rgba(255,255,255,0.08)"; ctx.lineWidth = 0.5; ctx.stroke();
-  }
-  // Agents — overlay as colored dots on isometric projection
-  if (world) {
-    type AgentDraw = { px: number; py: number; depth: number; col: [number, number, number]; r: number };
-    const agentDraws: AgentDraw[] = [];
-    for (const a of world.agents) {
-      const x = Math.floor(a.pos / (S * S));
-      const y = Math.floor((a.pos % (S * S)) / S);
-      const z = a.pos % S;
-      const ox = ((a.id * 0.137) % 1 - 0.5) * TW * 0.4;
-      const oy = ((a.id * 0.241) % 1 - 0.5) * TH * 0.4;
-      const px = cx + (x - z) * TW + ox;
-      const py = cy + (x + z) * TH * 0.5 - y * TH - TH * 0.7 + oy;
-      const col = world.cladeColors.get(a.cladeId) ?? [1, 1, 1];
-      const r = 3 + Math.min(5, a.energy * 0.6);
-      agentDraws.push({ px, py, depth: x + z - y, col, r });
-    }
-    agentDraws.sort((a, b) => a.depth - b.depth);
-    for (const d of agentDraws) {
-      ctx.beginPath();
-      ctx.arc(d.px, d.py, d.r, 0, Math.PI * 2);
-      ctx.fillStyle = `rgb(${Math.floor(d.col[0] * 255)},${Math.floor(d.col[1] * 255)},${Math.floor(d.col[2] * 255)})`;
-      ctx.fill();
-      ctx.strokeStyle = "rgba(0,0,0,0.5)"; ctx.lineWidth = 0.5; ctx.stroke();
-    }
+    ctx.strokeStyle = `rgba(${bright},${bright},${bright},0.06)`; ctx.lineWidth = 0.5; ctx.stroke();
   }
 }
 
@@ -663,12 +591,6 @@ interface VisStats {
   phiFormula: string; legacyCount: number; legacySeeded: boolean;
   lawCount: number; sig: InvariantSig;
   revivals?: number;
-  // Agent ecology
-  pop?: number; speciesAlive?: number; cladesAlive?: number;
-  avgEnergy?: number; avgPathogen?: number; avgImmunity?: number;
-  avgPredBias?: number; avgBuild?: number; avgAltruism?: number;
-  groupRatio?: number; armsRace?: boolean; seasonFactor?: number;
-  worldTick?: number;
   events?: { t: number; type: string; description: string }[];
   // Sign-crossing barrier
   barrierAMean?: number; barrierBMean?: number; barrierCross?: number; barrierFlips?: number;
@@ -723,8 +645,7 @@ export default function UniverseSimulation() {
   const bestSigRef = useRef<InvariantSig>({ meanAbs: 0, energyRatio: 0.5, spatialOrder: 0.5, stability: 0.5 });
   const lowEnergyRef = useRef(0);
   const revivalsRef = useRef(0);
-  const worldRef = useRef<World | null>(null);
-  const latticeAbsRef = useRef<Float32Array>(new Float32Array(N));
+  const eventsRef = useRef<{ t: number; type: string; description: string }[]>([]);
   const barrierRef = useRef<BarrierField | null>(null);
   const barrierCanvasRef = useRef<HTMLCanvasElement>(null);
   const weatherRef = useRef<WeatherSystem | null>(null);
@@ -779,7 +700,6 @@ export default function UniverseSimulation() {
       bestFitnessRef.current = savedSession.stats.fitness;
       bestSigRef.current = savedSession.stats.sig;
       revivalsRef.current = savedSession.stats.revivals ?? 0;
-      worldRef.current = savedSession.world ? reviveWorld(savedSession.world) : createWorld();
       barrierRef.current = savedSession.barrier ? reviveBarrier(savedSession.barrier) : createBarrier();
       weatherRef.current = savedSession.weather ? reviveWeather(savedSession.weather) : createWeather();
       patternsRef.current = savedSession.patterns ? revivePatterns(savedSession.patterns) : createPatterns(N);
@@ -797,7 +717,6 @@ export default function UniverseSimulation() {
       universeRef.current = 1;
       tickRef.current = 0;
       genRef.current = 0;
-      worldRef.current = createWorld();
       barrierRef.current = createBarrier();
       weatherRef.current = createWeather();
       patternsRef.current = createPatterns(N);
@@ -895,64 +814,46 @@ export default function UniverseSimulation() {
           lowEnergyRef.current = 0;
         }
 
-        // ── Tick agent ecology (Stages 1–16): feed it lattice energy as resource ──
-        if (worldRef.current) {
-          const lat = latticeAbsRef.current;
-          const cf = combinedRef.current;
-          for (let i = 0; i < N; i++) lat[i] = Math.abs(cf[i]);
-          tickWorld(worldRef.current, lat);
-        }
-
         // ── Weather: transient Gaussian Ψ perturbations ──
         if (weatherRef.current) {
           const wResult = tickWeather(weatherRef.current, combinedRef.current, S, tickRef.current);
-          if (wResult.spawned && worldRef.current) {
-            const w = worldRef.current;
-            w.events.push({ t: w.tick, type: `weather:${wResult.spawned.kind}`, description: wResult.spawned.description });
-            if (w.events.length > 60) w.events.shift();
+          if (wResult.spawned) {
+            eventsRef.current.push({ t: tickRef.current, type: `weather:${wResult.spawned.kind}`, description: wResult.spawned.description });
+            if (eventsRef.current.length > 60) eventsRef.current.shift();
           }
         }
 
         // ── Pattern detection: voxel age tracking → NEW + IRREDUCIBLE events ──
         if (patternsRef.current) {
           const pEvents = detectPatterns(patternsRef.current, combinedRef.current, tickRef.current);
-          if (pEvents.length > 0 && worldRef.current) {
-            const w = worldRef.current;
-            for (const ev of pEvents) {
-              w.events.push({
-                t: w.tick,
-                type: ev.kind === "NEW" ? "new-cluster" : "irreducible",
-                description: ev.description,
-              });
-            }
-            while (w.events.length > 60) w.events.shift();
+          for (const ev of pEvents) {
+            eventsRef.current.push({
+              t: tickRef.current,
+              type: ev.kind === "NEW" ? "new-cluster" : "irreducible",
+              description: ev.description,
+            });
           }
+          if (pEvents.length > 0) while (eventsRef.current.length > 60) eventsRef.current.shift();
         }
 
         // ── Sign-crossing barrier: bidirectional coupling with main Ψ ──
         if (barrierRef.current) {
           const cf = combinedRef.current;
-          // Compute main mean for cross modulation
           let mSum = 0;
           for (let i = 0; i < N; i++) mSum += cf[i];
           const mainMean = mSum / N;
           const flipped = tickBarrier(barrierRef.current, mainMean);
-
-          // Inject barrier signal as weak additive bias into the main combined field
           const sig = barrierSignal(barrierRef.current, S);
           const COUPLING = 0.04;
           for (let i = 0; i < N; i++) {
             cf[i] = Math.max(-1, Math.min(1, cf[i] + COUPLING * sig[i]));
           }
-
-          // Polarity-flip events surface in the evolutionary log
-          if (flipped && worldRef.current) {
-            const w = worldRef.current;
+          if (flipped) {
             const desc = barrierRef.current.aHistory[barrierRef.current.aHistory.length - 1] >= 0
               ? "Barrier polarity → A(+) dominant"
               : "Barrier polarity → B(−) dominant";
-            w.events.push({ t: w.tick, type: "polarity-flip", description: desc });
-            if (w.events.length > 60) w.events.shift();
+            eventsRef.current.push({ t: tickRef.current, type: "polarity-flip", description: desc });
+            if (eventsRef.current.length > 60) eventsRef.current.shift();
           }
         }
 
@@ -961,9 +862,9 @@ export default function UniverseSimulation() {
         const ctx = threeRef.current;
         if (ctx) {
           ctx.pivot.rotation.x = pitchRef.current;
-          updateScene(ctx, combinedRef.current, rotYRef.current, worldRef.current);
+          updateScene(ctx, combinedRef.current, rotYRef.current);
         } else if (canvasRef.current) {
-          drawLattice2D(canvasRef.current, combinedRef.current, worldRef.current);
+          drawLattice2D(canvasRef.current, combinedRef.current);
         }
 
         // Evolve population every generation
@@ -987,7 +888,7 @@ export default function UniverseSimulation() {
             legacyCount: legacyRef.current.length,
             lawCount: confirmedLaws, sig: m.sig,
             revivals: revivalsRef.current,
-            ...(worldRef.current ? worldStats(worldRef.current) : {}),
+            events: eventsRef.current.slice(-20),
             ...((): Partial<VisStats> => {
               const br = barrierRef.current;
               if (!br) return {};
@@ -1043,7 +944,6 @@ export default function UniverseSimulation() {
               sig: bestSigRef.current,
               revivals: revivalsRef.current,
             },
-            world: worldRef.current ? serializeWorld(worldRef.current) : undefined,
             barrier: barrierRef.current ? serializeBarrier(barrierRef.current) : undefined,
             weather: weatherRef.current ? serializeWeather(weatherRef.current) : undefined,
             patterns: patternsRef.current ? serializePatterns(patternsRef.current) : undefined,
@@ -1133,7 +1033,7 @@ export default function UniverseSimulation() {
       <div className="w-full max-w-2xl">
         <div className="mb-3 text-center">
           <h1 className="text-xl font-bold tracking-wide text-gray-100">Yunabi Discovery Engine</h1>
-          <p className="text-xs text-gray-400 mt-0.5">A tiny universe that <span className="text-emerald-300">evolves its own physics</span>, <span className="text-sky-300">grows life inside itself</span>, and <span className="text-amber-300">never resets</span>.</p>
+          <p className="text-xs text-gray-400 mt-0.5">A tiny universe that <span className="text-emerald-300">evolves its own physics</span>, <span className="text-sky-300">discovers invariant laws</span>, and <span className="text-amber-300">never resets</span>.</p>
         </div>
 
         {showIntro && (
@@ -1145,8 +1045,7 @@ export default function UniverseSimulation() {
             >×</button>
             <div className="font-semibold text-violet-200 mb-1">What am I looking at?</div>
             A {S}×{S}×{S} cube of cells running a self-discovered physics formula (the <span className="font-mono text-purple-300">φ(x)</span> below the canvas).
-            The colored dots are autonomous agents with 13-gene genomes — they live, mutate, speciate, and feed on the field.
-            Weather, plagues, and a parallel "barrier" universe perturb everything. Nothing here was scripted; it's all emergent. Just watch — or scroll down to see what it's discovered.
+            Weather events and a parallel sign-crossing "barrier" universe perturb the field. The system detects stable patterns, tracks invariant laws, and never resets — close the tab and come back; the same universe is still running.
           </div>
         )}
 
@@ -1192,8 +1091,7 @@ export default function UniverseSimulation() {
                   `Yunabi Universe #${stats.universe} · Gen ${stats.generation} · Tick ${tickRef.current}\n` +
                   `φ(x) = ${stats.phiFormula}\n` +
                   `Fitness ${(stats.fitness*100).toFixed(1)}%  ·  Complexity ${(stats.complexity*100).toFixed(1)}%  ·  Stability ${(stats.sig.stability*100).toFixed(1)}%\n` +
-                  `Population ${stats.pop ?? 0}  ·  Species ${stats.speciesAlive ?? 0}  ·  Clades ${stats.cladesAlive ?? 0}  ·  Confirmed laws ${stats.lawCount}\n` +
-                  `Stable cells ${stats.stableCells ?? 0}  ·  Oldest age ${stats.oldestAge ?? 0}\n` +
+                  `Confirmed laws ${stats.lawCount}  ·  Stable cells ${stats.stableCells ?? 0}  ·  Oldest age ${stats.oldestAge ?? 0}\n` +
                   `→ yunabi.app`;
                 try {
                   navigator.clipboard.writeText(summary);
@@ -1218,23 +1116,6 @@ export default function UniverseSimulation() {
           <Pill label="Ep (pot.)"   value={stats.Ep.toFixed(1)}                        color="text-indigo-400" />
           <Pill label="Laws ⚖"      value={String(stats.lawCount)}                     color={lawsColor} />
           <Pill label="Revivals ✺"  value={String(stats.revivals ?? 0)}                color={(stats.revivals ?? 0) > 0 ? "text-rose-400" : "text-gray-500"} />
-        </div>
-
-        {/* Agent ecology stats */}
-        <div className="mt-3 grid grid-cols-3 sm:grid-cols-6 gap-2">
-          <Pill label="Population 🧬" value={String(stats.pop ?? 0)}                                              color={(stats.pop ?? 0) > 0 ? "text-emerald-300" : "text-gray-500"} />
-          <Pill label="Species 🌿"     value={String(stats.speciesAlive ?? 0)}                                     color={(stats.speciesAlive ?? 0) > 0 ? "text-teal-300" : "text-gray-500"} />
-          <Pill label="Clades 🧭"      value={String(stats.cladesAlive ?? 0)}                                      color="text-sky-300" />
-          <Pill label="Avg Energy"     value={(stats.avgEnergy ?? 0).toFixed(1)}                                   color="text-yellow-300" />
-          <Pill label="Pathogen ☣"     value={(stats.avgPathogen ?? 0).toFixed(2)}                                 color={(stats.avgPathogen ?? 0) > 0.4 ? "text-fuchsia-400" : "text-gray-400"} />
-          <Pill label="Season ☀❄"      value={`${((stats.seasonFactor ?? 1) * 100).toFixed(0)}%`}                  color={(stats.seasonFactor ?? 1) > 1 ? "text-amber-300" : "text-blue-300"} />
-        </div>
-
-        <div className="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-2">
-          <Pill label="Immunity"  value={`${((stats.avgImmunity ?? 0) * 100).toFixed(0)}%`}  color="text-violet-300" />
-          <Pill label="Predators" value={`${((stats.avgPredBias ?? 0) * 100).toFixed(0)}%`}  color="text-red-300" />
-          <Pill label="Builders"  value={`${((stats.avgBuild ?? 0) * 100).toFixed(0)}%`}     color="text-amber-300" />
-          <Pill label={stats.armsRace ? "Red Queen 🔥" : "Group Sel."} value={`${((stats.groupRatio ?? 0) * 100).toFixed(0)}%`} color={stats.armsRace ? "text-rose-400" : "text-cyan-300"} />
         </div>
 
         {/* Weather + pattern stability */}
@@ -1282,13 +1163,6 @@ export default function UniverseSimulation() {
                 <div key={i} className="text-[10px] font-mono text-gray-300 flex gap-2">
                   <span className="text-gray-600">t{e.t}</span>
                   <span className={
-                    e.type === "speciation" ? "text-emerald-400" :
-                    e.type === "extinction" ? "text-rose-400" :
-                    e.type === "panspermia" ? "text-cyan-400" :
-                    e.type === "plague" ? "text-fuchsia-400" :
-                    e.type === "heatwave" ? "text-orange-400" :
-                    e.type === "ice-age" ? "text-blue-400" :
-                    e.type === "fertility-bloom" ? "text-lime-400" :
                     e.type === "polarity-flip" ? "text-fuchsia-400" :
                     e.type === "new-cluster" ? "text-emerald-300" :
                     e.type === "irreducible" ? "text-yellow-300" :
