@@ -249,29 +249,37 @@ function initPredNN(): PredNN {
   };
 }
 
-function predNNForward(nn: PredNN, x: number[]): { h: number[], out: number[] } {
-  const h   = nn.b1.map((b, j) =>
+const sig = (z: number) => 1 / (1 + Math.exp(-z));
+
+function predNNForward(nn: PredNN, x: number[]): { h: number[], pre2: number[], out: number[] } {
+  const h    = nn.b1.map((b, j) =>
     Math.tanh(nn.w1[j].reduce((s, w, i) => s + w * x[i], b))
   );
-  const out = nn.b2.map((b, k) =>
+  const pre2 = nn.b2.map((b, k) =>
     nn.w2[k].reduce((s, w, j) => s + w * h[j], b)
   );
-  return { h, out };
+  const out = pre2.map(sig);   // sigmoid output → always in (0, 1)
+  return { h, pre2, out };
 }
 
 function predNNStep(nn: PredNN, sample: [number[], number[]], lr: number): number {
   const [x, y] = sample;
   const { h, out } = predNNForward(nn, x);
   let loss = 0;
-  const dOut = out.map((o, k) => { const e = o - y[k]; loss += e * e; return e; });
+  // dL/d(pre2) = (out - y) * sig' = (out - y) * out * (1 - out)
+  const dPre2 = out.map((o, k) => {
+    const e = o - y[k];
+    loss += e * e;
+    return e * o * (1 - o);
+  });
   loss /= PRED_OUT;
   const dH = Array(PRED_H).fill(0);
   for (let k = 0; k < PRED_OUT; k++) {
     for (let j = 0; j < PRED_H;  j++) {
-      dH[j] += nn.w2[k][j] * dOut[k];
-      nn.w2[k][j] -= lr * dOut[k] * h[j];
+      dH[j] += nn.w2[k][j] * dPre2[k];
+      nn.w2[k][j] -= lr * dPre2[k] * h[j];
     }
-    nn.b2[k] -= lr * dOut[k];
+    nn.b2[k] -= lr * dPre2[k];
   }
   for (let j = 0; j < PRED_H; j++) {
     const g = dH[j] * (1 - h[j] * h[j]);
@@ -1550,6 +1558,11 @@ export default function UniverseSimulation() {
           popRef.current = newPop2;
           fitnessScoresRef.current = new Array(POP_SIZE).fill(0);
           eventsRef.current = [];
+          // Reset predictor NN buffer on universe transition — dynamics change
+          predBufferRef.current   = [];
+          predLastVecRef.current  = null;
+          predLossHistRef.current = [];
+          setPredStats(null);
         }
 
         if (tickRef.current % 5 === 0 && bestMetrics) {
