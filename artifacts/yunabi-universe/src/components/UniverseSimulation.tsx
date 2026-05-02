@@ -38,6 +38,10 @@ const NEIGHBOR_K = 0.14;     // spatial Laplacian coupling (field locality)
 const SIG_THRESHOLD = 0.22;  // invariant signature similarity threshold
 const LAW_MATCHES = 2;       // universe matches needed to confirm a law
 
+// Universe lifecycle
+const UNIVERSE_LIFETIME = 3000; // ticks per universe epoch before transition
+const MAX_CHRONICLE = 50;       // max past universe records to keep
+
 // Precomputed 6-connectivity neighbor list for every cell
 const NEIGHBORS: number[][] = Array.from({ length: N }, (_, i) => {
   const x = Math.floor(i / (S * S)), y = Math.floor((i % (S * S)) / S), z = i % S;
@@ -358,6 +362,8 @@ interface SavedSession {
   barrier?: SavedBarrier;
   weather?: SavedWeather;
   patterns?: SavedPatterns;
+  chronicle?: UniverseRecord[];
+  seenFormulas?: [string, number][];
 }
 
 interface DiscoveredLaw {
@@ -367,6 +373,19 @@ interface DiscoveredLaw {
   firstUniverse: number;
   lastUniverse: number;
   confirmedRules: string[]; // descNode of rules that produce this invariant
+}
+
+interface UniverseRecord {
+  num: number;
+  lifetimeTicks: number;
+  generations: number;
+  peakFitness: number;
+  peakComplexity: number;
+  bestFormula: string;
+  peakLaws: number;
+  revivals: number;
+  totalEvents: number;
+  endedAt: number; // wall clock ms
 }
 
 function mergeLegacy(existing: LegacyRule[], incoming: LegacyRule[]): LegacyRule[] {
@@ -600,6 +619,9 @@ interface VisStats {
   newBursts?: number; noveltyDrought?: number;
   // Multi-rule blend
   ruleFormulas?: string[]; ruleFitnesses?: number[]; ruleWeights?: number[][];
+  // Universe progress
+  ticksRemaining?: number;
+  universeProgress?: number; // 0–1
 }
 
 function Pill({ label, value, color = "text-gray-100" }: { label: string; value: string; color?: string }) {
@@ -648,6 +670,11 @@ export default function UniverseSimulation() {
   const lowEnergyRef = useRef(0);
   const revivalsRef = useRef(0);
   const eventsRef = useRef<{ t: number; type: string; description: string }[]>([]);
+  const chronicleRef = useRef<UniverseRecord[]>([]);
+  const seenFormulasRef = useRef<Map<string, number>>(new Map());
+  const universePeakFitnessRef = useRef(0);
+  const universePeakComplexityRef = useRef(0);
+  const universeBestFormulaRef = useRef("");
   const barrierRef = useRef<BarrierField | null>(null);
   const barrierCanvasRef = useRef<HTMLCanvasElement>(null);
   const weatherRef = useRef<WeatherSystem | null>(null);
@@ -661,6 +688,9 @@ export default function UniverseSimulation() {
   const [showLibrary, setShowLibrary] = useState(false);
   const [showPresets, setShowPresets] = useState(false);
   const [showLaws, setShowLaws] = useState(false);
+  const [showChronicle, setShowChronicle] = useState(false);
+  const [showAbout, setShowAbout] = useState(false);
+  const [chronicleSnapshot, setChronicleSnapshot] = useState<UniverseRecord[]>([]);
   const [sessionLoaded, setSessionLoaded] = useState(false);
   const [librarySnapshot, setLibrarySnapshot] = useState<LegacyRule[]>([]);
   const [lawsSnapshot, setLawsSnapshot] = useState<DiscoveredLaw[]>([]);
@@ -699,6 +729,13 @@ export default function UniverseSimulation() {
       setLibrarySnapshot(savedSession.legacy);
       setLawsSnapshot(savedSession.laws);
       setUniverseHistory(savedSession.history);
+      if (savedSession.chronicle) {
+        chronicleRef.current = savedSession.chronicle;
+        setChronicleSnapshot(savedSession.chronicle);
+      }
+      if (savedSession.seenFormulas) {
+        seenFormulasRef.current = new Map(savedSession.seenFormulas);
+      }
       bestFitnessRef.current = savedSession.stats.fitness;
       bestSigRef.current = savedSession.stats.sig;
       revivalsRef.current = savedSession.stats.revivals ?? 0;
@@ -770,7 +807,12 @@ export default function UniverseSimulation() {
         for (let i = 0; i < popRef.current.length; i++) {
           const sub = popRef.current[i];
           const [metrics, combined] = stepSubLat(sub);
-          fitnessScoresRef.current[i] = (fitnessScoresRef.current[i] ?? 0) * 0.9 + metrics.fitness * 0.1;
+          // Novelty pressure: reward formulas that are new to the gene pool
+          const formulaKey = descNode(sub.rules[0]);
+          const seenCount = seenFormulasRef.current.get(formulaKey) ?? 0;
+          const noveltyBonus = seenCount === 0 ? 0.08 : Math.max(0, 0.05 * Math.exp(-seenCount * 0.08));
+          const effectiveFitness = Math.min(1, metrics.fitness + noveltyBonus);
+          fitnessScoresRef.current[i] = (fitnessScoresRef.current[i] ?? 0) * 0.9 + effectiveFitness * 0.1;
           if (metrics.fitness > bestF) {
             bestF = metrics.fitness; bestMetrics = metrics; combinedRef.current = combined;
             bestFormula = sub.rules.length > 1
@@ -783,6 +825,10 @@ export default function UniverseSimulation() {
             bestWeightsRef.current = [...sub.weights];
             bestSigRef.current = { ...sub.sigAcc };
           }
+          // Track per-universe peaks
+          if (metrics.fitness > universePeakFitnessRef.current) universePeakFitnessRef.current = metrics.fitness;
+          if (metrics.complexity > universePeakComplexityRef.current) universePeakComplexityRef.current = metrics.complexity;
+          if (bestFormula) universeBestFormulaRef.current = bestFormula;
         }
 
         // ── Extinction guard: if best field is collapsing toward zero, inject energy ──
@@ -874,8 +920,82 @@ export default function UniverseSimulation() {
           const scored = popRef.current.map((sub, i) => [sub, fitnessScoresRef.current[i]] as [SubLat, number]);
           scored.sort((a, b) => b[1] - a[1]);
           const survivors = scored.slice(0, 2).map(s => s[0]);
+          // Update seen-formula counts for surviving rules
+          for (const sub of survivors) {
+            const key = descNode(sub.rules[0]);
+            seenFormulasRef.current.set(key, (seenFormulasRef.current.get(key) ?? 0) + 1);
+          }
           const newPop = [...survivors, ...survivors.map(mutateSub)];
           popRef.current = newPop; fitnessScoresRef.current = new Array(newPop.length).fill(0); genRef.current++;
+        }
+
+        // ── Universe epoch transition ──
+        if (tickRef.current > 0 && tickRef.current % UNIVERSE_LIFETIME === 0) {
+          // Record this universe in the chronicle
+          const confirmedNow = discoveredLawsRef.current.filter(l => l.matchCount >= LAW_MATCHES).length;
+          const record: UniverseRecord = {
+            num: universeRef.current,
+            lifetimeTicks: UNIVERSE_LIFETIME,
+            generations: genRef.current,
+            peakFitness: universePeakFitnessRef.current,
+            peakComplexity: universePeakComplexityRef.current,
+            bestFormula: universeBestFormulaRef.current,
+            peakLaws: confirmedNow,
+            revivals: revivalsRef.current,
+            totalEvents: eventsRef.current.length,
+            endedAt: Date.now(),
+          };
+          const newChronicle = [...chronicleRef.current, record].slice(-MAX_CHRONICLE);
+          chronicleRef.current = newChronicle;
+          setChronicleSnapshot([...newChronicle]);
+
+          // Save best rule to legacy and check for laws
+          const legacyEntry: LegacyRule = {
+            rule: bestRuleRef.current,
+            companions: popRef.current.map(s => s.rules[0]).filter(r => r !== bestRuleRef.current),
+            weights: [...bestWeightsRef.current],
+            score: bestFitnessRef.current * 100,
+            fitness: bestFitnessRef.current,
+            universe: universeRef.current,
+            sig: { ...bestSigRef.current },
+            isLaw: false,
+            lawCount: confirmedNow,
+          };
+          const merged = mergeLegacy(legacyRef.current, [legacyEntry]);
+          const [newLaws] = detectAndUpdateLaws(discoveredLawsRef.current, legacyEntry, legacyRef.current, universeRef.current);
+          legacyRef.current = merged;
+          discoveredLawsRef.current = newLaws;
+          saveLegacy(merged);
+          saveLaws(newLaws);
+          setLibrarySnapshot([...merged]);
+          setLawsSnapshot([...newLaws]);
+
+          // Push peak fitness to sparkline history
+          setUniverseHistory(h => [...h, universePeakFitnessRef.current].slice(-MAX_HISTORY));
+
+          // Advance to next universe
+          universeRef.current++;
+          tickRef.current = 0;
+          genRef.current = 0;
+          revivalsRef.current = 0;
+          // Reset per-universe peak trackers
+          universePeakFitnessRef.current = 0;
+          universePeakComplexityRef.current = 0;
+          universeBestFormulaRef.current = "";
+          // Re-seed population: top survivor stays, others are fresh + one legacy injection
+          const topSub = popRef.current[0];
+          const newPop2: SubLat[] = [topSub];
+          if (merged.length > 0) {
+            const lr = merged[Math.floor(Math.random() * Math.min(3, merged.length))];
+            const injected = mkSubLat(); injected.rules = [lr.rule, mkNode()]; injected.weights = [0.8, 0.4];
+            newPop2.push(injected);
+          } else {
+            newPop2.push(mkSubLat());
+          }
+          while (newPop2.length < POP_SIZE) newPop2.push(mkSubLat());
+          popRef.current = newPop2;
+          fitnessScoresRef.current = new Array(POP_SIZE).fill(0);
+          eventsRef.current = [];
         }
 
         if (tickRef.current % 5 === 0 && bestMetrics) {
@@ -926,6 +1046,8 @@ export default function UniverseSimulation() {
                 noveltyDrought: noveltyDrought(pd, tickRef.current),
               };
             })(),
+            ticksRemaining: UNIVERSE_LIFETIME - (tickRef.current % UNIVERSE_LIFETIME),
+            universeProgress: (tickRef.current % UNIVERSE_LIFETIME) / UNIVERSE_LIFETIME,
           }));
         }
         if (sessionLoaded && tickRef.current % 10 === 0) {
@@ -956,6 +1078,8 @@ export default function UniverseSimulation() {
             barrier: barrierRef.current ? serializeBarrier(barrierRef.current) : undefined,
             weather: weatherRef.current ? serializeWeather(weatherRef.current) : undefined,
             patterns: patternsRef.current ? serializePatterns(patternsRef.current) : undefined,
+            chronicle: [...chronicleRef.current],
+            seenFormulas: [...seenFormulasRef.current.entries()],
           });
         }
       } else {
@@ -1228,19 +1352,39 @@ export default function UniverseSimulation() {
           </div>
         )}
 
+        {/* Universe epoch progress bar */}
+        <div className="mt-3 bg-gray-900/60 border border-gray-800 rounded-lg px-3 py-2">
+          <div className="flex items-center justify-between mb-1">
+            <span className="text-[10px] text-gray-500 font-mono">Universe {stats.universe} · epoch {((stats.universeProgress ?? 0) * 100).toFixed(0)}%</span>
+            <span className="text-[10px] text-gray-600 font-mono">{stats.ticksRemaining ?? UNIVERSE_LIFETIME} ticks until transition</span>
+          </div>
+          <div className="w-full h-1.5 bg-gray-800 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-violet-700 to-emerald-500 rounded-full transition-all duration-300"
+              style={{ width: `${((stats.universeProgress ?? 0) * 100).toFixed(1)}%` }}
+            />
+          </div>
+        </div>
+
         {/* Controls */}
         <div className="mt-3 flex flex-wrap gap-2 justify-center">
           <button onClick={togglePause} className="px-4 py-2 rounded text-sm font-medium bg-gray-700 hover:bg-gray-600 border border-gray-600 transition-all">
             {running ? "⏸ Pause" : "▶ Resume"}<span className="text-xs text-gray-400 ml-1">[Space]</span>
           </button>
-          <button onClick={() => { setShowPresets(p => !p); setShowLibrary(false); setShowLaws(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showPresets ? "bg-violet-800 border-violet-600 text-violet-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
+          <button onClick={() => { setShowPresets(p => !p); setShowLibrary(false); setShowLaws(false); setShowChronicle(false); setShowAbout(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showPresets ? "bg-violet-800 border-violet-600 text-violet-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
             ⚗ Inject Rule
           </button>
-          <button onClick={() => { setShowLibrary(l => !l); setShowPresets(false); setShowLaws(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showLibrary ? "bg-blue-900 border-blue-600 text-blue-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
+          <button onClick={() => { setShowLibrary(l => !l); setShowPresets(false); setShowLaws(false); setShowChronicle(false); setShowAbout(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showLibrary ? "bg-blue-900 border-blue-600 text-blue-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
             📚 Library {librarySnapshot.length > 0 ? `(${librarySnapshot.length})` : ""}
           </button>
-          <button onClick={() => { setShowLaws(l => !l); setShowPresets(false); setShowLibrary(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showLaws ? "bg-emerald-900 border-emerald-600 text-emerald-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
+          <button onClick={() => { setShowLaws(l => !l); setShowPresets(false); setShowLibrary(false); setShowChronicle(false); setShowAbout(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showLaws ? "bg-emerald-900 border-emerald-600 text-emerald-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
             ⚖ Laws {confirmedLaws.length > 0 ? `(${confirmedLaws.length})` : ""}
+          </button>
+          <button onClick={() => { setShowChronicle(c => !c); setShowPresets(false); setShowLibrary(false); setShowLaws(false); setShowAbout(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showChronicle ? "bg-amber-900 border-amber-600 text-amber-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
+            📜 Chronicle {chronicleSnapshot.length > 0 ? `(${chronicleSnapshot.length})` : ""}
+          </button>
+          <button onClick={() => { setShowAbout(a => !a); setShowPresets(false); setShowLibrary(false); setShowLaws(false); setShowChronicle(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showAbout ? "bg-gray-700 border-gray-500 text-gray-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
+            ? How it works
           </button>
         </div>
 
@@ -1337,6 +1481,97 @@ export default function UniverseSimulation() {
                 ))}
               </div>
             )}
+          </div>
+        )}
+
+        {/* Chronicle panel */}
+        {showChronicle && (
+          <div className="mt-3 bg-gray-900 border border-amber-900/50 rounded-xl p-3">
+            <p className="text-xs text-amber-300 font-semibold mb-2">📜 Universe Chronicle</p>
+            {chronicleSnapshot.length === 0 ? (
+              <p className="text-[10px] text-gray-600 text-center py-4">
+                No completed universes yet — each universe runs for {UNIVERSE_LIFETIME} ticks, then transitions.<br/>
+                <span className="text-gray-700">The current epoch progress bar shows how far along you are.</span>
+              </p>
+            ) : (
+              <div className="space-y-2 max-h-72 overflow-y-auto">
+                {[...chronicleSnapshot].reverse().map((rec, i) => (
+                  <div key={i} className="bg-gray-800 rounded-lg px-3 py-2 border border-gray-700">
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-xs font-bold text-amber-300">Universe {rec.num}</span>
+                      <span className="text-[9px] text-gray-600">{new Date(rec.endedAt).toLocaleTimeString()}</span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1 mb-1.5">
+                      <div className="text-[10px]"><span className="text-gray-500">Peak fit</span> <span className="text-emerald-300 font-mono">{(rec.peakFitness*100).toFixed(1)}%</span></div>
+                      <div className="text-[10px]"><span className="text-gray-500">Complexity</span> <span className="text-violet-300 font-mono">{(rec.peakComplexity*100).toFixed(1)}%</span></div>
+                      <div className="text-[10px]"><span className="text-gray-500">Laws</span> <span className="text-amber-300 font-mono">{rec.peakLaws}</span></div>
+                      <div className="text-[10px]"><span className="text-gray-500">Gens</span> <span className="text-gray-300 font-mono">{rec.generations}</span></div>
+                      <div className="text-[10px]"><span className="text-gray-500">Revivals</span> <span className={`font-mono ${rec.revivals > 0 ? "text-rose-400" : "text-gray-500"}`}>{rec.revivals}</span></div>
+                      <div className="text-[10px]"><span className="text-gray-500">Events</span> <span className="text-sky-300 font-mono">{rec.totalEvents}</span></div>
+                    </div>
+                    <p className="text-[9px] font-mono text-purple-400 truncate">φ = {rec.bestFormula || "—"}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* About / How it works panel */}
+        {showAbout && (
+          <div className="mt-3 bg-gray-900 border border-gray-700 rounded-xl p-4 text-xs text-gray-300 space-y-3">
+            <p className="text-sm font-bold text-gray-100">How the Yunabi Discovery Engine works</p>
+
+            <div><p className="font-semibold text-violet-300 mb-0.5">The lattice — {S}³ = {N} cells</p>
+            <p className="text-gray-400">A 3D cube of {N} cells, each holding a real-valued field state Ψ ∈ ℝ. Every tick, every cell is updated by the physics formula φ(x). The 3D view shows each cell as a colored voxel — hue is fixed by position, brightness and size by field intensity, red tint = positive, blue = negative.</p></div>
+
+            <div><p className="font-semibold text-violet-300 mb-0.5">φ(x) — self-discovered physics formula</p>
+            <p className="text-gray-400">The update rule φ(x) is a random expression tree (addition, multiplication, tanh, sin, conditional branches) that evolved automatically. It is not hand-coded. 4 candidate formulas compete each tick; the one producing the highest fitness score drives the visible field. The formula is shown below the canvas.</p></div>
+
+            <div><p className="font-semibold text-violet-300 mb-0.5">Ω memory field — temporal inertia</p>
+            <p className="text-gray-400">Each cell maintains an exponentially-weighted running average of its own past: Ω[i] = 0.88·Ω[i] + 0.12·x[i]. This is fed back into φ as x̃ = x + 0.25·Ω, giving each cell a sense of where it came from. Without Ω the field would be memoryless; with it, patterns persist and build inertia.</p></div>
+
+            <div><p className="font-semibold text-violet-300 mb-0.5">Laplacian coupling — spatial locality</p>
+            <p className="text-gray-400">Each cell is weakly coupled to its 6 face-sharing neighbors via a discrete Laplacian: ∇²x[i] = Σ(neighbors) (x[j] - x[i]). This diffuses structure across the lattice, creating coherent spatial patterns instead of independent noise. Coupling strength = 0.14.</p></div>
+
+            <div><p className="font-semibold text-violet-300 mb-0.5">Causal Δ-clamp — finite propagation speed</p>
+            <p className="text-gray-400">Each tick, no cell can change by more than MAX_DELTA = 2.5. This enforces a "speed of light" — information cannot teleport across the lattice. It prevents runaway divergence and creates wave-like propagation fronts.</p></div>
+
+            <div><p className="font-semibold text-violet-300 mb-0.5">Observer entanglement — 2 observers per rule</p>
+            <p className="text-gray-400">Each candidate formula runs 2 observer arrays that evolve slightly independently, then are pulled toward their consensus mean (strength γ). This creates a mini many-worlds within each candidate — the consensus field is what gets measured. It stabilizes the dynamics and reduces chaos.</p></div>
+
+            <div><p className="font-semibold text-violet-300 mb-0.5">Multi-rule blend — 4 competing candidates</p>
+            <p className="text-gray-400">4 candidate formulas run every tick. Each accumulates an EMA fitness score. The winner drives the field. Every {TICKS_PER_GEN} ticks (one generation), the bottom 2 are killed and replaced with mutants of the top 2. Mutations perturb the expression tree: swap operators, change constants, add/remove branches.</p></div>
+
+            <div><p className="font-semibold text-violet-300 mb-0.5">Novelty pressure — anti-stagnation</p>
+            <p className="text-gray-400">Formulas that survive too many generations get a novelty penalty in their effective fitness score (bonus decays as e^(-0.08·generations)). This stops the gene pool from converging on a single formula forever and keeps the search exploring new territory across universes.</p></div>
+
+            <div><p className="font-semibold text-violet-300 mb-0.5">Fitness function — what "good physics" means</p>
+            <p className="text-gray-400">fitness = 0.40 × structured_complexity + 0.35 × invariant_stability + 0.25 × persistence. Structured complexity rewards spatial variety, temporal change rate, and edge density. Invariant stability rewards low temporal rate and balanced kinetic/potential energy. Persistence rewards non-zero field energy. Together: the universe prefers rules that produce rich, stable, non-trivial patterns.</p></div>
+
+            <div><p className="font-semibold text-violet-300 mb-0.5">Extinction guard — no death</p>
+            <p className="text-gray-400">If field mean |Ψ| drops below 0.4 for 60 consecutive ticks, all observer arrays get a Gaussian energy injection (σ=1.2). This prevents the field from collapsing to zero. Revivals are counted and shown in the Revivals pill.</p></div>
+
+            <div><p className="font-semibold text-violet-300 mb-0.5">Universe epochs — {UNIVERSE_LIFETIME} ticks each</p>
+            <p className="text-gray-400">Every {UNIVERSE_LIFETIME} ticks, the current universe "ends": its best rule is saved to the Legacy Library, law detection runs, a chronicle entry is written, and a new epoch begins with a re-seeded population. The field itself is never reset — continuity is maintained. The epoch progress bar shows how far along the current universe is.</p></div>
+
+            <div><p className="font-semibold text-violet-300 mb-0.5">Sign-crossing barrier — parallel universe coupling</p>
+            <p className="text-gray-400">A separate {BS}³ lattice runs a sign-segregated field: one half constrained to A(+) values, the other to B(−), separated by a thin barrier. The barrier's mean state is used to modulate the main field (COUPLING=0.04). When the barrier's dominant half flips polarity, a "polarity-flip" event is logged. The XZ slice is visualized in the barrier panel below.</p></div>
+
+            <div><p className="font-semibold text-violet-300 mb-0.5">Weather system — transient perturbations</p>
+            <p className="text-gray-400">Occasionally a weather event spawns: a Gaussian blob (σ ≈ 2–4 cells) is injected into the field with a random sign and strength. Weather types include: pulse (sharp spike), drift (slow mean shift), drought (energy drain), rain (moderate positive), storm (high energy), frost (dampening), heatwave (amplifying). Events are logged in the Event Log.</p></div>
+
+            <div><p className="font-semibold text-violet-300 mb-0.5">Pattern detection — stable cluster tracking</p>
+            <p className="text-gray-400">Every cell tracks its "stable age" — how many consecutive ticks it stayed within ±5. Cells that stay stable for 20+ ticks form clusters. When a new cluster emerges, a "new-cluster" event fires. The most persistent configuration (highest age without reset) is tracked as the "irreducible" pattern. Stable cell count, oldest age, and longest streak are all shown in the stats.</p></div>
+
+            <div><p className="font-semibold text-violet-300 mb-0.5">Invariant law detection — cross-universe physics</p>
+            <p className="text-gray-400">Each universe's best rule produces a signature (stability, spatial order, energy ratio, field density). When a new universe's rule produces a signature within distance 0.22 of a prior universe's signature, a candidate law is registered. After {LAW_MATCHES} matches across different universes, the law is confirmed. Confirmed laws appear in the ⚖ Laws panel. These are rules so fundamental that independent universes keep rediscovering them.</p></div>
+
+            <div><p className="font-semibold text-violet-300 mb-0.5">Legacy library + rule injection</p>
+            <p className="text-gray-400">The top 8 best rules ever found (by fitness) are saved to localStorage and persist forever. At each universe transition, the new population is seeded with one legacy rule alongside fresh random candidates. You can also manually inject any legacy rule or preset via the ⚗ Inject Rule button.</p></div>
+
+            <div><p className="font-semibold text-violet-300 mb-0.5">Autosave — never resets</p>
+            <p className="text-gray-400">Every 10 ticks, the full session is serialized to localStorage: population, field state, Ω memory, barrier, weather, patterns, legacy library, discovered laws, universe history, chronicle, and formula novelty map. Close the tab and come back — the exact same universe continues from where it left off.</p></div>
           </div>
         )}
 
