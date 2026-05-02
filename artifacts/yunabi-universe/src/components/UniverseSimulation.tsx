@@ -129,6 +129,97 @@ function descNode(n: PN, d = 0): string {
   return `[${descNode(n.cond!, d + 1)}>0?${descNode(n.tr!, d + 1)}:${descNode(n.fl!, d + 1)}]`;
 }
 
+// ===================== NEURAL NETWORK RULES (Step 1) =====================
+// Small MLP: 6 inputs → 5 hidden (tanh) → 1 output (tanh)
+// Inputs: [self+memory, cross-species, omega_fast, omega_mid, omega_slow, laplacian/5]
+interface NNWeights {
+  w1: number[][]; // [5][6]
+  b1: number[];   // [5]
+  w2: number[];   // [5]
+  b2: number;
+}
+
+function mkNN(): NNWeights {
+  return {
+    w1: Array.from({ length: 5 }, () => Array.from({ length: 6 }, () => randn() * 0.4)),
+    b1: Array.from({ length: 5 }, () => randn() * 0.1),
+    w2: Array.from({ length: 5 }, () => randn() * 0.4),
+    b2: randn() * 0.1,
+  };
+}
+
+function evalNN(nn: NNWeights, inputs: number[]): number {
+  const h = nn.w1.map((row, j) =>
+    Math.tanh(row.reduce((s, w, k) => s + w * (inputs[k] ?? 0), 0) + nn.b1[j])
+  );
+  return Math.tanh(nn.w2.reduce((s, w, j) => s + w * h[j], 0) + nn.b2);
+}
+
+function mutNN(nn: NNWeights, rate = 0.18): NNWeights {
+  const g = (v: number) => v + (Math.random() < rate ? randn() * 0.25 : 0);
+  return {
+    w1: nn.w1.map(row => row.map(g)),
+    b1: nn.b1.map(g),
+    w2: nn.w2.map(g),
+    b2: g(nn.b2),
+  };
+}
+
+// ===================== AGENT (Step 4) =====================
+// Discrete entities that live on the lattice, evolve brains, and co-evolve with the field
+// Brain: 4 inputs → 4 hidden → 3 outputs
+// Inputs: [local_psi1, local_psi2, energy/10, age/100]
+// Outputs: [move_bias (-1=random,+1=gradient), inject_psi1, inject_psi2]
+interface Agent {
+  id: number;
+  x: number; y: number; z: number;
+  energy: number;
+  age: number;
+  lineage: number;
+  brain: NNWeights; // reuse NNWeights but dims are different (4→4→3, padded to same struct)
+}
+
+const AGENT_BRAIN_IN = 4;
+const AGENT_BRAIN_H  = 4;
+const AGENT_BRAIN_OUT = 3;
+const MAX_AGENTS = 24;
+const AGENT_INIT = 4;
+const AGENT_REPRODUCE_ENERGY = 9;
+const AGENT_DIE_ENERGY = -1;
+const AGENT_MAX_AGE = 250;
+let _agentIdCounter = 0;
+
+function mkAgentBrain(): NNWeights {
+  return {
+    w1: Array.from({ length: AGENT_BRAIN_H }, () => Array.from({ length: AGENT_BRAIN_IN }, () => randn() * 0.5)),
+    b1: Array.from({ length: AGENT_BRAIN_H }, () => 0),
+    w2: Array.from({ length: AGENT_BRAIN_OUT }, () => randn() * 0.5),
+    b2: 0,
+  };
+}
+
+function evalAgentBrain(brain: NNWeights, inputs: number[]): number[] {
+  const h = brain.w1.map((row, j) =>
+    Math.tanh(row.reduce((s, w, k) => s + w * (inputs[k] ?? 0), 0) + brain.b1[j])
+  );
+  // 3 separate output neurons reading the hidden layer
+  const outs: number[] = [];
+  for (let o = 0; o < AGENT_BRAIN_OUT; o++) {
+    let sum = 0;
+    for (let j = 0; j < AGENT_BRAIN_H; j++) sum += (brain.w2[o * AGENT_BRAIN_H + j] ?? brain.w2[j] ?? 0) * h[j];
+    outs.push(Math.tanh(sum + brain.b2));
+  }
+  return outs;
+}
+
+function mutAgentBrain(brain: NNWeights): NNWeights {
+  return mutNN(brain, 0.25);
+}
+
+function mkAgent(x: number, y: number, z: number, lineage: number): Agent {
+  return { id: _agentIdCounter++, x, y, z, energy: 4, age: 0, lineage, brain: mkAgentBrain() };
+}
+
 // ===================== PRESETS =====================
 interface Preset { label: string; desc: string; node: PN; }
 const PRESETS: Preset[] = [
@@ -179,17 +270,20 @@ interface SubLat {
   omegaSlow: Float32Array;   // slow (~100 tick)  memory
   rules: PN[];
   weights: number[];
-  // Ψ₂ — second coupled species (enables cross-catalysis + compartmentalization)
+  nnWeights: NNWeights;      // Step 1: neural network physics rule for Ψ₁
+  // Ψ₂ — second coupled species
   obs2: Float32Array[];
   omega2Fast: Float32Array;
   omega2Mid:  Float32Array;
   omega2Slow: Float32Array;
   rules2: PN[];
   weights2: number[];
+  nnWeights2: NNWeights;     // Step 1: neural network physics rule for Ψ₂
   // Shared dynamics
   mass: Float32Array; momentum: Float32Array; momentum2: Float32Array;
   prevCombined: Float32Array; prevCombined2: Float32Array;
   sigAcc: SigAcc;
+  meanAbsHistory: number[];  // Step 2: rolling window for homeostasis tracking
 }
 
 interface Metrics {
@@ -198,8 +292,10 @@ interface Metrics {
   meanSpeed: number; energyRatio: number;
   complexity: number; fitness: number;
   sig: InvariantSig;
-  phaseSeparation: number;  // fraction of cells where Ψ₁·Ψ₂ < 0 (proto-compartments)
-  crossCoupling: number;    // normalized |crossCorr(Ψ₁,Ψ₂)| (autocatalytic coupling strength)
+  phaseSeparation: number;   // fraction of cells where Ψ₁·Ψ₂ < 0 (proto-compartments)
+  crossCoupling: number;     // normalized |crossCorr(Ψ₁,Ψ₂)| (autocatalytic coupling strength)
+  predScore: number;         // Step 2: how well omegaSlow predicts current field
+  homeostasisScore: number;  // Step 2: stability of field energy over time
 }
 
 function randn(): number {
@@ -231,6 +327,7 @@ function mkSubLat(): SubLat {
     omegaSlow: new Float32Array(N),
     rules: [mkNode(), mkNode()],
     weights: [0.7 + Math.random() * 0.3, 0.5 + Math.random() * 0.5],
+    nnWeights: mkNN(),
     obs2: Array.from({ length: NUM_OBS }, () => {
       const o = new Float32Array(N);
       for (let i = 0; i < N; i++) o[i] = base2[i] + 0.1 * randn();
@@ -241,22 +338,33 @@ function mkSubLat(): SubLat {
     omega2Slow: new Float32Array(N),
     rules2: [mkNode(), mkNode()],
     weights2: [0.7 + Math.random() * 0.3, 0.5 + Math.random() * 0.5],
+    nnWeights2: mkNN(),
     mass, momentum: new Float32Array(N), momentum2: new Float32Array(N),
     prevCombined: new Float32Array(N), prevCombined2: new Float32Array(N),
     sigAcc: { meanAbs: 0, energyRatio: 0, spatialOrder: 0, stability: 0, count: 0 },
+    meanAbsHistory: [],
   };
 }
 
 function stepSubLat(sub: SubLat): [Metrics, Float32Array, Float32Array] {
   // Precompute current species means for cross-species coupling inputs
   const psi1Mean = new Float32Array(N);
+  // Lazy-init NN and history fields for SubLats loaded from old saves or hot-reload
+  if (!sub.nnWeights)      sub.nnWeights  = mkNN();
+  if (!sub.nnWeights2)     sub.nnWeights2 = mkNN();
+  if (!sub.meanAbsHistory) sub.meanAbsHistory = [];
+  if (!sub.obs2)  sub.obs2  = Array.from({ length: NUM_OBS }, () => new Float32Array(N));
+  if (!sub.omega2Fast) sub.omega2Fast = new Float32Array(N);
+  if (!sub.omega2Mid)  sub.omega2Mid  = new Float32Array(N);
+  if (!sub.omega2Slow) sub.omega2Slow = new Float32Array(N);
+
   const psi2Mean = new Float32Array(N);
   for (let i = 0; i < N; i++) {
     psi1Mean[i] = sub.obs.reduce((s, o) => s + o[i], 0) / NUM_OBS;
     psi2Mean[i] = sub.obs2.reduce((s, o) => s + o[i], 0) / NUM_OBS;
   }
 
-  // ── Step Ψ₁ observers: φ₁(x₁+Ω, Ψ₂, Ωf, Ωm, Ωs) ──
+  // ── Step Ψ₁ observers: φ₁ = blend(GP tree, NN) (Step 1) ──
   for (let k = 0; k < NUM_OBS; k++) {
     const obs = sub.obs[k];
     const next = new Float32Array(N);
@@ -267,14 +375,18 @@ function stepSubLat(sub: SubLat): [Metrics, Float32Array, Float32Array] {
       laplacian[i] = lap / Math.max(NEIGHBORS[i].length, 1);
     }
     for (let i = 0; i < N; i++) {
-      const x1 = obs[i] + OMEGA_K * sub.omegaMid[i]; // self + mid-memory (backward compat)
-      let phi = 0, wSum = 0;
+      const x1 = obs[i] + OMEGA_K * sub.omegaMid[i];
+      // GP tree contribution
+      let gpPhi = 0, wSum = 0;
       for (let r = 0; r < sub.rules.length; r++) {
         const w = Math.max(0.01, sub.weights[r]);
-        phi += w * evalNode(sub.rules[r], x1, psi2Mean[i], sub.omegaFast[i], sub.omegaMid[i], sub.omegaSlow[i]);
+        gpPhi += w * evalNode(sub.rules[r], x1, psi2Mean[i], sub.omegaFast[i], sub.omegaMid[i], sub.omegaSlow[i]);
         wSum += w;
       }
-      phi /= wSum;
+      gpPhi /= wSum;
+      // NN contribution (Step 1): inputs = [self+mem, cross, omFast, omMid, omSlow, lap/4]
+      const nnPhi = evalNN(sub.nnWeights, [x1, psi2Mean[i], sub.omegaFast[i], sub.omegaMid[i], sub.omegaSlow[i], laplacian[i] / 4]);
+      const phi = 0.5 * gpPhi + 0.5 * nnPhi;
       const proposed = obs[i] + sub.alpha * phi + NEIGHBOR_K * laplacian[i] + sub.beta * randn();
       const delta = Math.max(-MAX_DELTA, Math.min(MAX_DELTA, proposed - obs[i]));
       next[i] = Math.max(-20, Math.min(20, obs[i] + delta));
@@ -282,7 +394,7 @@ function stepSubLat(sub: SubLat): [Metrics, Float32Array, Float32Array] {
     for (let i = 0; i < N; i++) obs[i] = next[i];
   }
 
-  // ── Step Ψ₂ observers: φ₂(x₂+Ω₂, Ψ₁, Ω₂f, Ω₂m, Ω₂s) ──
+  // ── Step Ψ₂ observers: φ₂ = blend(GP tree, NN) (Step 1) ──
   for (let k = 0; k < NUM_OBS; k++) {
     const obs2 = sub.obs2[k];
     const next2 = new Float32Array(N);
@@ -293,14 +405,16 @@ function stepSubLat(sub: SubLat): [Metrics, Float32Array, Float32Array] {
       laplacian2[i] = lap / Math.max(NEIGHBORS[i].length, 1);
     }
     for (let i = 0; i < N; i++) {
-      const x2 = obs2[i] + OMEGA_K * sub.omega2Mid[i]; // Ψ₂ self + mid-memory
-      let phi2 = 0, wSum2 = 0;
+      const x2 = obs2[i] + OMEGA_K * sub.omega2Mid[i];
+      let gpPhi2 = 0, wSum2 = 0;
       for (let r = 0; r < sub.rules2.length; r++) {
         const w = Math.max(0.01, sub.weights2[r]);
-        phi2 += w * evalNode(sub.rules2[r], x2, psi1Mean[i], sub.omega2Fast[i], sub.omega2Mid[i], sub.omega2Slow[i]);
+        gpPhi2 += w * evalNode(sub.rules2[r], x2, psi1Mean[i], sub.omega2Fast[i], sub.omega2Mid[i], sub.omega2Slow[i]);
         wSum2 += w;
       }
-      phi2 /= wSum2;
+      gpPhi2 /= wSum2;
+      const nnPhi2 = evalNN(sub.nnWeights2, [x2, psi1Mean[i], sub.omega2Fast[i], sub.omega2Mid[i], sub.omega2Slow[i], laplacian2[i] / 4]);
+      const phi2 = 0.5 * gpPhi2 + 0.5 * nnPhi2;
       const proposed2 = obs2[i] + sub.alpha * phi2 + NEIGHBOR_K * laplacian2[i] + sub.beta * randn();
       const delta2 = Math.max(-MAX_DELTA, Math.min(MAX_DELTA, proposed2 - obs2[i]));
       next2[i] = Math.max(-20, Math.min(20, obs2[i] + delta2));
@@ -390,8 +504,27 @@ function stepSubLat(sub: SubLat): [Metrics, Float32Array, Float32Array] {
   // Cross-species coupling bonus: reward phase separation and non-trivial interactions
   const phaseSeparation = phaseSepCount / N;
   const crossCoupling = Math.min(1, Math.abs(crossCorr / N) / Math.max(meanAbs * meanAbs + 0.1, 0.1));
-  const crossBonus = Math.min(0.09, Math.max(phaseSeparation * 0.15, crossCoupling * 0.10));
-  const fitness = structuredComplexity * 0.37 + invStability * 0.32 + persistence * 0.22 + crossBonus;
+  const crossBonus = Math.min(0.07, Math.max(phaseSeparation * 0.12, crossCoupling * 0.09));
+
+  // Step 2 — Intelligence metrics
+  // predScore: how well slow memory tracks the current field (reward predictive accuracy)
+  let predErr = 0;
+  for (let i = 0; i < N; i++) predErr += Math.abs(combined[i] - sub.omegaSlow[i]);
+  const predScore = Math.exp(-(predErr / N) / (meanAbs + 0.1));
+
+  // homeostasisScore: reward stable field energy over time (anti-drift, set-point maintenance)
+  sub.meanAbsHistory.push(meanAbs);
+  if (sub.meanAbsHistory.length > 24) sub.meanAbsHistory.shift();
+  let hmVar = 0;
+  if (sub.meanAbsHistory.length >= 6) {
+    const hmMean = sub.meanAbsHistory.reduce((a, b) => a + b, 0) / sub.meanAbsHistory.length;
+    hmVar = sub.meanAbsHistory.reduce((s, v) => s + (v - hmMean) ** 2, 0) / sub.meanAbsHistory.length;
+  }
+  const homeostasisScore = Math.exp(-hmVar * 8);
+
+  // Fitness: blend all dimensions (complexity + stability + persistence + coupling + intelligence)
+  const fitness = structuredComplexity * 0.30 + invStability * 0.26 + persistence * 0.18
+    + crossBonus + predScore * 0.13 + homeostasisScore * 0.09;
 
   sub.prevCombined.set(combined);
   sub.prevCombined2.set(combined2);
@@ -401,7 +534,8 @@ function stepSubLat(sub: SubLat): [Metrics, Float32Array, Float32Array] {
   return [
     { SI: (stable / N) * 100, ESR: (excited / N) * 100, ED: edSum / N,
       Ep, Ek, Et, meanSpeed: sub.momentum.reduce((s, v) => s + Math.abs(v), 0) / N,
-      energyRatio, complexity: structuredComplexity, fitness, sig, phaseSeparation, crossCoupling },
+      energyRatio, complexity: structuredComplexity, fitness, sig,
+      phaseSeparation, crossCoupling, predScore, homeostasisScore },
     combined,
     combined2,
   ];
@@ -421,6 +555,9 @@ function mutateSub(sub: SubLat): SubLat {
   n.weights2 = sub.weights2.map(w => Math.max(0.01, w * (0.75 + Math.random() * 0.5)));
   if (Math.random() < 0.25 && n.rules2.length < 3) { n.rules2.push(mkNode()); n.weights2.push(0.4 + Math.random() * 0.4); }
   if (n.rules2.length > 3) { n.rules2 = n.rules2.slice(0, 3); n.weights2 = n.weights2.slice(0, 3); }
+  // Step 1: mutate NN weights alongside GP trees
+  n.nnWeights  = mutNN(sub.nnWeights);
+  n.nnWeights2 = mutNN(sub.nnWeights2);
   return n;
 }
 
@@ -437,12 +574,15 @@ interface SavedSubLat {
   omega?: number[];          // legacy single omega (backward compat)
   omegaFast?: number[]; omegaMid?: number[]; omegaSlow?: number[];
   rules: PN[]; weights: number[];
+  nnWeights?: NNWeights;
   obs2?: number[][];
   omega2Fast?: number[]; omega2Mid?: number[]; omega2Slow?: number[];
   rules2?: PN[]; weights2?: number[];
+  nnWeights2?: NNWeights;
   mass: number[]; momentum: number[]; momentum2?: number[];
   prevCombined: number[]; prevCombined2?: number[];
   sigAcc: SigAcc;
+  meanAbsHistory?: number[];
 }
 
 interface SavedSession {
@@ -550,7 +690,7 @@ const _pos = new THREE.Vector3();
 const _quat = new THREE.Quaternion();
 const _scale = new THREE.Vector3();
 
-function updateScene(ctx: ThreeCtx, state: Float32Array, state2: Float32Array, rotY: number) {
+function updateScene(ctx: ThreeCtx, state: Float32Array, state2: Float32Array, rotY: number, agents?: Agent[]) {
   const { mesh, pivot, renderer, scene, camera } = ctx;
   for (let i = 0; i < N; i++) {
     const v  = state[i];
@@ -581,6 +721,24 @@ function updateScene(ctx: ThreeCtx, state: Float32Array, state2: Float32Array, r
   }
   mesh.instanceMatrix.needsUpdate = true;
   if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+  // Step 4: highlight agent cells with bright white-yellow (overwrite their cube color)
+  if (agents && agents.length > 0) {
+    for (const ag of agents) {
+      const idx = ag.x * S * S + ag.y * S + ag.z;
+      if (idx >= 0 && idx < N) {
+        _color.setHSL(0.14, 1.0, 0.75 + Math.min(0.2, ag.energy / 50));
+        mesh.setColorAt(idx, _color);
+        // Scale slightly larger so agents are visually distinct
+        mesh.getMatrixAt(idx, _mat);
+        _mat.decompose(_pos, _quat, _scale);
+        _scale.set(0.92, 0.92, 0.92);
+        _mat.compose(_pos, _quat, _scale);
+        mesh.setMatrixAt(idx, _mat);
+      }
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+  }
   pivot.rotation.y = rotY;
   pivot.rotation.x = 0.28;
   renderer.render(scene, camera);
@@ -621,7 +779,7 @@ function buildThreeCtx(canvas: HTMLCanvasElement): ThreeCtx | null {
 }
 
 // ===================== 2D ISOMETRIC FALLBACK =====================
-function drawLattice2D(canvas: HTMLCanvasElement, state: Float32Array, state2: Float32Array) {
+function drawLattice2D(canvas: HTMLCanvasElement, state: Float32Array, state2: Float32Array, agents?: Agent[]) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   ctx.fillStyle = "#02020f";
@@ -660,6 +818,20 @@ function drawLattice2D(canvas: HTMLCanvasElement, state: Float32Array, state2: F
     ctx.fill();
     ctx.strokeStyle = `rgba(${bright},${bright},${bright},0.06)`; ctx.lineWidth = 0.5; ctx.stroke();
   }
+  // Step 4: draw agents as bright dots on the 2D view
+  if (agents && agents.length > 0) {
+    const cx2 = canvas.width / 2, cy2 = canvas.height / 2;
+    const TW2 = 14, TH2 = 8;
+    for (const ag of agents) {
+      const px = cx2 + (ag.x - ag.z) * TW2;
+      const py = cy2 + (ag.x + ag.z) * TH2 * 0.5 - ag.y * TH2;
+      ctx.beginPath();
+      ctx.arc(px, py, 3.5, 0, Math.PI * 2);
+      ctx.fillStyle = `hsla(50,100%,70%,0.9)`;
+      ctx.fill();
+      ctx.strokeStyle = "#fff"; ctx.lineWidth = 1; ctx.stroke();
+    }
+  }
 }
 
 function serializeSubLat(sub: SubLat): SavedSubLat {
@@ -670,17 +842,20 @@ function serializeSubLat(sub: SubLat): SavedSubLat {
     omegaMid:  Array.from(sub.omegaMid),
     omegaSlow: Array.from(sub.omegaSlow),
     rules: sub.rules, weights: [...sub.weights],
+    nnWeights: sub.nnWeights,
     obs2: sub.obs2.map(o => Array.from(o)),
     omega2Fast: Array.from(sub.omega2Fast),
     omega2Mid:  Array.from(sub.omega2Mid),
     omega2Slow: Array.from(sub.omega2Slow),
     rules2: sub.rules2, weights2: [...sub.weights2],
+    nnWeights2: sub.nnWeights2,
     mass: Array.from(sub.mass),
     momentum: Array.from(sub.momentum),
     momentum2: Array.from(sub.momentum2),
     prevCombined: Array.from(sub.prevCombined),
     prevCombined2: Array.from(sub.prevCombined2),
     sigAcc: { ...sub.sigAcc },
+    meanAbsHistory: [...sub.meanAbsHistory],
   };
 }
 
@@ -698,18 +873,21 @@ function reviveSubLat(saved: SavedSubLat): SubLat {
     obs: saved.obs.map(o => Float32Array.from(o)),
     omegaFast, omegaMid, omegaSlow,
     rules: saved.rules, weights: saved.weights,
+    nnWeights:  saved.nnWeights  ?? mkNN(),
     obs2,
     omega2Fast: saved.omega2Fast ? Float32Array.from(saved.omega2Fast) : new Float32Array(sz),
     omega2Mid:  saved.omega2Mid  ? Float32Array.from(saved.omega2Mid)  : new Float32Array(sz),
     omega2Slow: saved.omega2Slow ? Float32Array.from(saved.omega2Slow) : new Float32Array(sz),
     rules2:   saved.rules2   ?? [mkNode(), mkNode()],
     weights2: saved.weights2 ?? [0.8, 0.5],
+    nnWeights2: saved.nnWeights2 ?? mkNN(),
     mass: Float32Array.from(saved.mass),
     momentum:  Float32Array.from(saved.momentum),
     momentum2: saved.momentum2 ? Float32Array.from(saved.momentum2) : new Float32Array(sz),
     prevCombined:  Float32Array.from(saved.prevCombined),
     prevCombined2: saved.prevCombined2 ? Float32Array.from(saved.prevCombined2) : new Float32Array(sz),
     sigAcc: saved.sigAcc,
+    meanAbsHistory: saved.meanAbsHistory ?? [],
   };
 }
 
@@ -763,6 +941,15 @@ interface VisStats {
   // Universe progress
   ticksRemaining?: number;
   universeProgress?: number; // 0–1
+  // Step 1: NN Physics
+  nnBlend?: number;     // always 0.5 (for display)
+  // Step 2: Intelligence fitness
+  predScore?: number;
+  homeostasisScore?: number;
+  // Step 4: Agents
+  agentCount?: number;
+  agentOldest?: number;
+  agentLineages?: number;
 }
 
 function Pill({ label, value, color = "text-gray-100" }: { label: string; value: string; color?: string }) {
@@ -821,8 +1008,14 @@ export default function UniverseSimulation() {
   const barrierCanvasRef = useRef<HTMLCanvasElement>(null);
   const weatherRef = useRef<WeatherSystem | null>(null);
   const patternsRef = useRef<PatternDetector | null>(null);
+  // Step 4: Agents
+  const agentsRef = useRef<Agent[]>([]);
+  // Step 3: LLM Observer
+  const lastObserveTickRef = useRef(0);
 
   const [running, setRunning] = useState(true);
+  const [observerText, setObserverText] = useState<string>("");
+  const [observerLoading, setObserverLoading] = useState(false);
   const [showIntro, setShowIntro] = useState(() => {
     try { return localStorage.getItem("yunabi_seen_intro_v1") !== "1"; } catch { return true; }
   });
@@ -901,6 +1094,10 @@ export default function UniverseSimulation() {
       barrierRef.current = createBarrier();
       weatherRef.current = createWeather();
       patternsRef.current = createPatterns(N);
+      // Step 4: spawn initial agents
+      agentsRef.current = Array.from({ length: AGENT_INIT }, (_, i) =>
+        mkAgent(Math.floor(Math.random() * S), Math.floor(Math.random() * S), Math.floor(Math.random() * S), i)
+      );
       setStats(s => ({
         ...s,
         universe: 1,
@@ -908,6 +1105,10 @@ export default function UniverseSimulation() {
         legacyCount: legacyRef.current.length,
         legacySeeded: false,
         lawCount: discoveredLawsRef.current.filter(l => l.matchCount >= LAW_MATCHES).length,
+        agentCount: AGENT_INIT,
+        agentOldest: 0,
+        agentLineages: AGENT_INIT,
+        nnBlend: 0.5,
       }));
     }
     setSessionLoaded(true);
@@ -1054,14 +1255,100 @@ export default function UniverseSimulation() {
           }
         }
 
+        // ── Step 4: Agent tick ──
+        if (agentsRef.current.length > 0) {
+          const cf = combinedRef.current;
+          const cf2 = combined2Ref.current;
+          const nextAgents: Agent[] = [];
+          for (const ag of agentsRef.current) {
+            const idx = ag.x * S * S + ag.y * S + ag.z;
+            const localPsi1 = cf[idx] ?? 0;
+            const localPsi2 = cf2[idx] ?? 0;
+            const outs = evalAgentBrain(ag.brain, [localPsi1, localPsi2, ag.energy / 10, ag.age / 100]);
+            // Move: outs[0] > 0 → move toward gradient, else random
+            const moveBias = outs[0];
+            let dx = 0, dy = 0, dz = 0;
+            if (moveBias > 0.4) {
+              // Gradient ascent on |combined|
+              let bestVal = Math.abs(localPsi1), bx = ag.x, by = ag.y, bz = ag.z;
+              const nb: [number,number,number][] = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+              for (const [nx, ny, nz] of nb) {
+                const nx2 = (ag.x + nx + S) % S, ny2 = (ag.y + ny + S) % S, nz2 = (ag.z + nz + S) % S;
+                const v = Math.abs(cf[nx2 * S * S + ny2 * S + nz2] ?? 0);
+                if (v > bestVal) { bestVal = v; bx = nx2; by = ny2; bz = nz2; }
+              }
+              dx = bx - ag.x; dy = by - ag.y; dz = bz - ag.z;
+            } else {
+              const dirs = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1],[0,0,0]];
+              const pick = dirs[Math.floor(Math.random() * dirs.length)];
+              dx = pick[0]; dy = pick[1]; dz = pick[2];
+            }
+            const nx = (ag.x + dx + S) % S;
+            const ny = (ag.y + dy + S) % S;
+            const nz = (ag.z + dz + S) % S;
+            const nIdx = nx * S * S + ny * S + nz;
+            // Inject influence into field (small)
+            cf[nIdx] = Math.max(-20, Math.min(20, (cf[nIdx] ?? 0) + outs[1] * 0.15));
+            cf2[nIdx] = Math.max(-20, Math.min(20, (cf2[nIdx] ?? 0) + outs[2] * 0.10));
+            // Energy from field
+            const energyGain = Math.abs(cf[nIdx] ?? 0) * 0.15 - 0.08;
+            const newEnergy = ag.energy + energyGain;
+            const newAge = ag.age + 1;
+            // Death conditions
+            if (newEnergy <= AGENT_DIE_ENERGY || newAge >= AGENT_MAX_AGE) continue;
+            const updatedAg: Agent = { ...ag, x: nx, y: ny, z: nz, energy: newEnergy, age: newAge };
+            nextAgents.push(updatedAg);
+            // Reproduction
+            if (newEnergy >= AGENT_REPRODUCE_ENERGY && nextAgents.length + agentsRef.current.length < MAX_AGENTS * 2) {
+              const child: Agent = mkAgent(nx, ny, nz, ag.lineage);
+              child.brain = mutAgentBrain(ag.brain);
+              child.energy = newEnergy / 2;
+              nextAgents.push(child);
+              updatedAg.energy = newEnergy / 2;
+            }
+          }
+          // Spawn new agents if population collapsed
+          while (nextAgents.length < 2) {
+            nextAgents.push(mkAgent(Math.floor(Math.random() * S), Math.floor(Math.random() * S), Math.floor(Math.random() * S), _agentIdCounter));
+          }
+          agentsRef.current = nextAgents.slice(0, MAX_AGENTS);
+        }
+
+        // ── Step 3: LLM Observer call (every ~80 ticks, non-blocking) ──
+        const OBSERVE_INTERVAL = 80;
+        if (tickRef.current - lastObserveTickRef.current >= OBSERVE_INTERVAL && bestMetrics && !observerLoading) {
+          lastObserveTickRef.current = tickRef.current;
+          const snapshot = {
+            universe: universeRef.current,
+            tick: tickRef.current,
+            fitness: Math.round(bestMetrics.fitness * 1000) / 1000,
+            complexity: Math.round(bestMetrics.complexity * 1000) / 1000,
+            phaseSep: Math.round((bestMetrics.phaseSeparation ?? 0) * 100),
+            predScore: Math.round((bestMetrics.predScore ?? 0) * 1000) / 1000,
+            homeostasis: Math.round((bestMetrics.homeostasisScore ?? 0) * 1000) / 1000,
+            agentCount: agentsRef.current.length,
+            laws: discoveredLawsRef.current.filter(l => l.matchCount >= LAW_MATCHES).length,
+            formula: bestFormula.slice(0, 80),
+          };
+          setObserverLoading(true);
+          fetch("/api/observe", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(snapshot),
+          }).then(r => r.json())
+            .then((d: { observation?: string }) => { if (d.observation) setObserverText(d.observation); })
+            .catch(() => {})
+            .finally(() => setObserverLoading(false));
+        }
+
         if (!dragRef.current.active) rotYRef.current += 0.005;
 
         const ctx = threeRef.current;
         if (ctx) {
           ctx.pivot.rotation.x = pitchRef.current;
-          updateScene(ctx, combinedRef.current, combined2Ref.current, rotYRef.current);
+          updateScene(ctx, combinedRef.current, combined2Ref.current, rotYRef.current, agentsRef.current);
         } else if (canvasRef.current) {
-          drawLattice2D(canvasRef.current, combinedRef.current, combined2Ref.current);
+          drawLattice2D(canvasRef.current, combinedRef.current, combined2Ref.current, agentsRef.current);
         }
 
         // Evolve population every generation
@@ -1161,6 +1448,12 @@ export default function UniverseSimulation() {
             revivals: revivalsRef.current,
             psi2Phase: m.phaseSeparation,
             psi2Cross: m.crossCoupling,
+            predScore: m.predScore,
+            homeostasisScore: m.homeostasisScore,
+            nnBlend: 0.5,
+            agentCount: agentsRef.current.length,
+            agentOldest: agentsRef.current.reduce((mx, a) => Math.max(mx, a.age), 0),
+            agentLineages: new Set(agentsRef.current.map(a => a.lineage)).size,
             events: eventsRef.current.slice(-20),
             ruleFormulas: popRef.current.map(sub =>
               sub.rules.length > 1
@@ -1508,6 +1801,153 @@ export default function UniverseSimulation() {
             </div>
           </div>
         )}
+
+        {/* Step 1: NN Physics panel */}
+        <div className="mt-3 p-3 bg-gray-900/60 border border-indigo-900/50 rounded-lg">
+          <div className="text-[10px] text-indigo-400 uppercase tracking-wider mb-2 font-semibold">
+            ⬡ NN Physics · GP+NN hybrid rules
+          </div>
+          <div className="space-y-1.5">
+            <SigBar label="NN blend" value={stats.nnBlend ?? 0.5} color="bg-indigo-500" />
+            <SigBar label="GP contribution" value={0.5} color="bg-violet-500" />
+          </div>
+          <div className="mt-2 text-[9px] text-gray-600 leading-relaxed">
+            Each tick: φ(x) = 0.5 × GP_tree(x, Ω) + 0.5 × NN(x, Ψ₂, Ωf, Ωm, Ωs, ∇)
+            <br/>NN weights co-evolve with GP rules every generation via mutation.
+          </div>
+          <div className="mt-1.5 flex gap-2 flex-wrap">
+            <div className="text-[9px] font-mono bg-indigo-950/60 border border-indigo-800/50 rounded px-2 py-1 text-indigo-300">
+              MLP: 6→5→1 (tanh)
+            </div>
+            <div className="text-[9px] font-mono bg-violet-950/60 border border-violet-800/50 rounded px-2 py-1 text-violet-300">
+              Ψ₂ NN: 6→5→1 (tanh)
+            </div>
+            <div className="text-[9px] font-mono bg-gray-800/60 border border-gray-700 rounded px-2 py-1 text-gray-400">
+              mutRate=0.18/gen
+            </div>
+          </div>
+        </div>
+
+        {/* Step 2: Intelligence Fitness panel */}
+        <div className="mt-3 p-3 bg-gray-900/60 border border-teal-900/50 rounded-lg">
+          <div className="text-[10px] text-teal-400 uppercase tracking-wider mb-2 font-semibold">
+            ⬡ Intelligence Fitness · predictive + homeostatic
+          </div>
+          <div className="space-y-1.5">
+            <SigBar
+              label="Pred. accuracy"
+              value={stats.predScore ?? 0}
+              color={(stats.predScore ?? 0) > 0.5 ? "bg-teal-500" : "bg-gray-600"}
+            />
+            <SigBar
+              label="Homeostasis"
+              value={stats.homeostasisScore ?? 0}
+              color={(stats.homeostasisScore ?? 0) > 0.5 ? "bg-cyan-500" : "bg-gray-600"}
+            />
+          </div>
+          <div className="mt-2 text-[9px] text-gray-600 leading-relaxed">
+            Predictive accuracy: how well Ω_slow predicts the current field (memory→prediction).
+            Homeostasis: stability of mean field energy over a 24-tick window (anti-drift).
+            Both contribute 13%+9% to fitness.
+          </div>
+          {(stats.predScore ?? 0) > 0.7 && (
+            <div className="mt-1.5 text-[9px] text-teal-300 font-mono">
+              ◈ High prediction — field is exhibiting anticipatory dynamics
+            </div>
+          )}
+          {(stats.homeostasisScore ?? 0) > 0.7 && (
+            <div className="mt-1.5 text-[9px] text-cyan-300 font-mono">
+              ◈ High homeostasis — field maintaining stable energy set-point
+            </div>
+          )}
+        </div>
+
+        {/* Step 3: LLM Observer panel */}
+        <div className="mt-3 p-3 bg-gray-900/60 border border-amber-900/50 rounded-lg">
+          <div className="text-[10px] text-amber-400 uppercase tracking-wider mb-2 font-semibold flex items-center gap-2">
+            ⬡ LLM Observer · scientific commentary
+            {observerLoading && (
+              <span className="text-[9px] text-gray-500 font-normal normal-case">observing…</span>
+            )}
+          </div>
+          {observerText ? (
+            <p className="text-xs text-gray-300 leading-relaxed italic">"{observerText}"</p>
+          ) : (
+            <p className="text-[10px] text-gray-600">
+              {observerLoading ? "Consulting AI observer…" : "Waiting for first observation (every 80 ticks)…"}
+            </p>
+          )}
+          <div className="mt-2 flex gap-2 flex-wrap">
+            <button
+              className="text-[10px] px-2 py-1 bg-sky-950/60 border border-sky-800/60 hover:border-sky-500 text-sky-300 rounded transition-all"
+              onClick={() => {
+                if (!weatherRef.current) return;
+                const sub = popRef.current[0]; if (!sub) return;
+                for (let i = 0; i < N; i++) sub.obs[0][i] += (Math.random() * 2 - 1) * 3;
+                eventsRef.current.push({ t: tickRef.current, type: "inject:storm", description: "Observer injected a field storm" });
+              }}
+            >⚡ Inject Storm</button>
+            <button
+              className="text-[10px] px-2 py-1 bg-violet-950/60 border border-violet-800/60 hover:border-violet-500 text-violet-300 rounded transition-all"
+              onClick={() => {
+                for (const sub of popRef.current) {
+                  sub.alpha = Math.min(0.8, sub.alpha * 1.4);
+                }
+                eventsRef.current.push({ t: tickRef.current, type: "inject:coupling", description: "Observer boosted cross-species coupling" });
+              }}
+            >🔗 Boost Coupling</button>
+            <button
+              className="text-[10px] px-2 py-1 bg-emerald-950/60 border border-emerald-800/60 hover:border-emerald-500 text-emerald-300 rounded transition-all"
+              onClick={() => {
+                const sub = popRef.current[0]; if (!sub) return;
+                const cx = Math.floor(S / 2), cy = Math.floor(S / 2), cz = Math.floor(S / 2);
+                for (let dx = -2; dx <= 2; dx++) for (let dy = -2; dy <= 2; dy++) for (let dz = -2; dz <= 2; dz++) {
+                  const i = ((cx+dx+S)%S)*S*S+((cy+dy+S)%S)*S+((cz+dz+S)%S);
+                  sub.obs[0][i] += 3 * Math.exp(-(dx*dx+dy*dy+dz*dz)/2);
+                }
+                eventsRef.current.push({ t: tickRef.current, type: "inject:seed", description: "Observer planted a Gaussian seed at center" });
+              }}
+            >🌱 Add Seed</button>
+          </div>
+          <div className="mt-1.5 text-[9px] text-gray-700">
+            AI observations every 80 ticks · action buttons directly perturb the field
+          </div>
+        </div>
+
+        {/* Step 4: Agents panel */}
+        <div className="mt-3 p-3 bg-gray-900/60 border border-rose-900/50 rounded-lg">
+          <div className="text-[10px] text-rose-400 uppercase tracking-wider mb-2 font-semibold">
+            ⬡ Replicating Agents · field co-evolution
+          </div>
+          <div className="grid grid-cols-3 gap-2 mb-2">
+            <Pill
+              label="Agents"
+              value={String(stats.agentCount ?? 0)}
+              color={(stats.agentCount ?? 0) > 0 ? "text-rose-300" : "text-gray-500"}
+            />
+            <Pill
+              label="Oldest age"
+              value={String(stats.agentOldest ?? 0)}
+              color="text-orange-300"
+            />
+            <Pill
+              label="Lineages"
+              value={String(stats.agentLineages ?? 0)}
+              color="text-yellow-300"
+            />
+          </div>
+          <div className="text-[9px] text-gray-600 leading-relaxed">
+            Agents move on the 3D lattice, sense Ψ₁ + Ψ₂, and inject back into the field.
+            Bright yellow-white cubes in the visualizer. Brain: 4→4→3 MLP, co-evolves by mutation.
+            Reproduce at energy≥{AGENT_REPRODUCE_ENERGY}, die at energy≤{AGENT_DIE_ENERGY} or age≥{AGENT_MAX_AGE}.
+            Max {MAX_AGENTS} agents live simultaneously.
+          </div>
+          {(stats.agentCount ?? 0) > MAX_AGENTS * 0.7 && (
+            <div className="mt-1.5 text-[9px] text-rose-300 font-mono">
+              ◈ Near capacity — agents competing intensely for field energy
+            </div>
+          )}
+        </div>
 
         {/* Event log */}
         {(stats.events?.length ?? 0) > 0 && (

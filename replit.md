@@ -94,3 +94,24 @@ Generated React Query hooks and fetch client from the OpenAPI spec (e.g. `useHea
 ### `scripts` (`@workspace/scripts`)
 
 Utility scripts package. Each script is a `.ts` file in `src/` with a corresponding npm script in `package.json`. Run scripts via `pnpm --filter @workspace/scripts run <script>`. Scripts can import any workspace package (e.g., `@workspace/db`) by adding it as a dependency in `scripts/package.json`.
+
+### `artifacts/yunabi-universe` (`@workspace/yunabi-universe`)
+
+React + Vite web app: **Yunabi Discovery Engine** — a 16×16×16 (4096-cell) 3D cellular automaton that evolves its own physics, discovers invariant laws, and runs forever (autosave/restore via localStorage).
+
+**Core simulation** (`src/components/UniverseSimulation.tsx`):
+- S=16, N=4096, POP_SIZE=4, TICKS_PER_GEN=20, UNIVERSE_LIFETIME=3000, MAX_CHRONICLE=50
+- Dual field Ψ₁/Ψ₂ with 3-timescale Ω memory (fast/mid/slow)
+- Genetic-programming tree-based phi rules with multi-rule blending + novelty pressure
+- Sign-crossing barrier field with bidirectional coupling
+- Weather system (Gaussian perturbations)
+- Pattern detection (cluster age, irreducibility)
+- Fitness: structured complexity + stability + persistence + cross-species coupling + intelligence
+
+**4 AI Layers (all implemented)**:
+1. **NN Physics** (`NNWeights`, `mkNN`, `evalNN`, `mutNN`): MLP 6→5→1 (tanh), blended 50/50 with GP tree every tick, co-evolves with rules via mutation each generation
+2. **Intelligence Fitness** (`predScore`, `homeostasisScore`): predictive accuracy (Ω_slow vs current field) + homeostasis (24-tick energy variance), contribute 13%+9% to fitness
+3. **LLM Observer** (POST `/api/observe`): sends state snapshot every 80 ticks, displays AI commentary; 3 action buttons (inject storm, boost coupling, add seed)
+4. **Replicating Agents** (`Agent`, `mkAgent`, `evalAgentBrain`, `mutAgentBrain`): discrete entities on lattice, brain MLP 4→4→3, sense Ψ₁+Ψ₂, inject into field, reproduce at energy≥9, die at energy≤-1 or age≥250, max 24 agents
+
+**API**: `POST /api/observe` (gpt-5-nano via AI_INTEGRATIONS_OPENAI_BASE_URL + API_KEY)
