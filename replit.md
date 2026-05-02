@@ -114,4 +114,11 @@ React + Vite web app: **Yunabi Discovery Engine** — a 16×16×16 (4096-cell) 3
 3. **LLM Observer** (POST `/api/observe`): sends state snapshot every 80 ticks, displays AI commentary; 3 action buttons (inject storm, boost coupling, add seed)
 4. **Replicating Agents** (`Agent`, `mkAgent`, `evalAgentBrain`, `mutAgentBrain`): discrete entities on lattice, brain MLP 4→4→3, sense Ψ₁+Ψ₂, inject into field, reproduce at energy≥9, die at energy≤-1 or age≥250, max 24 agents
 
-**API**: `POST /api/observe` (gpt-5-nano via AI_INTEGRATIONS_OPENAI_BASE_URL + API_KEY)
+**Predictor NN** (in-browser, `initPredNN`/`predNNForward`/`predNNStep`/`metricsToVec`):
+- Architecture: 7→16→7 MLP (tanh hidden, linear output)
+- Inputs: [fitness, complexity, phaseSep, predScore, homeostasis, agentFrac, lawFrac]
+- Trains online every 80 ticks via mini-batch SGD (lr=0.015, 20 steps/update, buffer 200 samples)
+- Predicts next-80-tick state; displays dual bar (now vs predicted) with delta for each metric
+- Pure in-browser JS — no external API, zero latency, improves continuously as simulation runs
+
+**API**: `POST /api/observe` (gpt-5-nano via @workspace/integrations-openai-ai-server SDK, max_completion_tokens=8192)

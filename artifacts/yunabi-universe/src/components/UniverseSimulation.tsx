@@ -220,6 +220,83 @@ function mkAgent(x: number, y: number, z: number, lineage: number): Agent {
   return { id: _agentIdCounter++, x, y, z, energy: 4, age: 0, lineage, brain: mkAgentBrain() };
 }
 
+// ===================== PREDICTOR NN =====================
+// Watches 7 simulation metrics and learns to forecast the next 80-tick state online.
+// Architecture: 7 → 16 → 7  (tanh hidden, linear output, mini-batch online SGD)
+const PRED_IN         = 7;
+const PRED_H          = 16;
+const PRED_OUT        = 7;
+const PRED_MAX_BUFFER = 200;
+const PRED_MIN_TRAIN  = 8;
+const PRED_STEPS      = 20;
+const PRED_LR         = 0.015;
+const PRED_INTERVAL   = 80;
+
+interface PredNN {
+  w1: number[][];  // [PRED_H][PRED_IN]
+  b1: number[];    // [PRED_H]
+  w2: number[][];  // [PRED_OUT][PRED_H]
+  b2: number[];    // [PRED_OUT]
+}
+
+function initPredNN(): PredNN {
+  const r = () => (Math.random() - 0.5) * 0.4;
+  return {
+    w1: Array.from({ length: PRED_H   }, () => Array.from({ length: PRED_IN  }, r)),
+    b1: Array(PRED_H).fill(0),
+    w2: Array.from({ length: PRED_OUT }, () => Array.from({ length: PRED_H   }, r)),
+    b2: Array(PRED_OUT).fill(0),
+  };
+}
+
+function predNNForward(nn: PredNN, x: number[]): { h: number[], out: number[] } {
+  const h   = nn.b1.map((b, j) =>
+    Math.tanh(nn.w1[j].reduce((s, w, i) => s + w * x[i], b))
+  );
+  const out = nn.b2.map((b, k) =>
+    nn.w2[k].reduce((s, w, j) => s + w * h[j], b)
+  );
+  return { h, out };
+}
+
+function predNNStep(nn: PredNN, sample: [number[], number[]], lr: number): number {
+  const [x, y] = sample;
+  const { h, out } = predNNForward(nn, x);
+  let loss = 0;
+  const dOut = out.map((o, k) => { const e = o - y[k]; loss += e * e; return e; });
+  loss /= PRED_OUT;
+  const dH = Array(PRED_H).fill(0);
+  for (let k = 0; k < PRED_OUT; k++) {
+    for (let j = 0; j < PRED_H;  j++) {
+      dH[j] += nn.w2[k][j] * dOut[k];
+      nn.w2[k][j] -= lr * dOut[k] * h[j];
+    }
+    nn.b2[k] -= lr * dOut[k];
+  }
+  for (let j = 0; j < PRED_H; j++) {
+    const g = dH[j] * (1 - h[j] * h[j]);
+    for (let i = 0; i < PRED_IN; i++) nn.w1[j][i] -= lr * g * x[i];
+    nn.b1[j] -= lr * g;
+  }
+  return loss;
+}
+
+function metricsToVec(
+  m: { fitness: number; complexity: number; phaseSeparation?: number; predScore?: number; homeostasisScore?: number },
+  agentCount: number,
+  laws: number
+): number[] {
+  return [
+    m.fitness,
+    m.complexity,
+    m.phaseSeparation   ?? 0,
+    m.predScore         ?? 0,
+    m.homeostasisScore  ?? 0,
+    agentCount / MAX_AGENTS,
+    Math.min(laws / 10, 1),
+  ];
+}
+
 // ===================== PRESETS =====================
 interface Preset { label: string; desc: string; node: PN; }
 const PRESETS: Preset[] = [
@@ -1013,10 +1090,19 @@ export default function UniverseSimulation() {
   // Step 3: LLM Observer
   const lastObserveTickRef = useRef(0);
   const observerLoadingRef = useRef(false); // ref so animation loop always sees current value
+  // Predictor NN
+  const predNNRef       = useRef<PredNN>(initPredNN());
+  const predBufferRef   = useRef<Array<[number[], number[]]>>([]);
+  const predLastVecRef  = useRef<number[] | null>(null);
+  const predLastTickRef = useRef(0);
+  const predLossHistRef = useRef<number[]>([]);
 
   const [running, setRunning] = useState(true);
   const [observerText, setObserverText] = useState<string>("");
   const [observerLoading, setObserverLoading] = useState(false);
+  const [predStats, setPredStats] = useState<{
+    loss: number; samples: number; prediction: number[]; current: number[];
+  } | null>(null);
   const [showIntro, setShowIntro] = useState(() => {
     try { return localStorage.getItem("yunabi_seen_intro_v1") !== "1"; } catch { return true; }
   });
@@ -1347,6 +1433,30 @@ export default function UniverseSimulation() {
               observerLoadingRef.current = false;
               setObserverLoading(false);
             });
+        }
+
+        // ── Predictor NN: collect sample + train every 80 ticks ──────────────
+        if (bestMetrics && tickRef.current - predLastTickRef.current >= PRED_INTERVAL) {
+          predLastTickRef.current = tickRef.current;
+          const lawCount = discoveredLawsRef.current.filter(l => l.matchCount >= LAW_MATCHES).length;
+          const vec = metricsToVec(bestMetrics, agentsRef.current.length, lawCount);
+          if (predLastVecRef.current) {
+            predBufferRef.current.push([predLastVecRef.current, vec]);
+            if (predBufferRef.current.length > PRED_MAX_BUFFER) predBufferRef.current.shift();
+            if (predBufferRef.current.length >= PRED_MIN_TRAIN) {
+              let totalLoss = 0;
+              for (let step = 0; step < PRED_STEPS; step++) {
+                const idx = Math.floor(Math.random() * predBufferRef.current.length);
+                totalLoss += predNNStep(predNNRef.current, predBufferRef.current[idx], PRED_LR);
+              }
+              predLossHistRef.current.push(totalLoss / PRED_STEPS);
+              if (predLossHistRef.current.length > 30) predLossHistRef.current.shift();
+              const { out } = predNNForward(predNNRef.current, vec);
+              const avgLoss = predLossHistRef.current.reduce((a, b) => a + b, 0) / predLossHistRef.current.length;
+              setPredStats({ loss: avgLoss, samples: predBufferRef.current.length, prediction: out, current: vec });
+            }
+          }
+          predLastVecRef.current = vec;
         }
 
         if (!dragRef.current.active) rotYRef.current += 0.005;
@@ -1955,6 +2065,61 @@ export default function UniverseSimulation() {
               ◈ Near capacity — agents competing intensely for field energy
             </div>
           )}
+        </div>
+
+        {/* Predictor NN panel */}
+        <div className="mt-3 p-3 bg-gray-900/60 border border-violet-900/50 rounded-lg">
+          <div className="text-[10px] text-violet-400 uppercase tracking-wider mb-2 font-semibold flex items-center gap-2">
+            ⬡ Predictor NN · online learning
+            {predStats && predStats.samples < PRED_MIN_TRAIN && (
+              <span className="text-[9px] text-gray-600 normal-case font-normal">collecting…</span>
+            )}
+            {predStats && predStats.samples >= PRED_MIN_TRAIN && (
+              <span className="text-[9px] text-violet-600 normal-case font-normal font-mono">
+                loss {predStats.loss.toFixed(4)}
+              </span>
+            )}
+          </div>
+          {!predStats ? (
+            <p className="text-[10px] text-gray-600">Waiting for first 80-tick sample…</p>
+          ) : predStats.samples < PRED_MIN_TRAIN ? (
+            <p className="text-[10px] text-gray-600">
+              Collecting training data — {predStats.samples}/{PRED_MIN_TRAIN} samples
+            </p>
+          ) : (() => {
+            const labels  = ["Fitness","Complexity","Phase sep","Pred acc","Homeostasis","Agents","Laws"];
+            const colors  = ["text-teal-300","text-violet-300","text-sky-300","text-cyan-300","text-emerald-300","text-rose-300","text-amber-300"];
+            const barClrs = ["bg-teal-600","bg-violet-600","bg-sky-600","bg-cyan-600","bg-emerald-600","bg-rose-600","bg-amber-600"];
+            return (
+              <div className="space-y-1.5">
+                {labels.map((lbl, i) => {
+                  const cur  = Math.max(0, Math.min(1, predStats.current[i] ?? 0));
+                  const pred = Math.max(0, Math.min(1, predStats.prediction[i] ?? 0));
+                  const delta = pred - cur;
+                  return (
+                    <div key={i} className="flex items-center gap-2">
+                      <span className="text-[9px] text-gray-500 w-20 shrink-0">{lbl}</span>
+                      <div className="relative flex-1 h-3 bg-gray-800 rounded-full overflow-hidden">
+                        <div className={`absolute left-0 top-0 h-full ${barClrs[i]} opacity-40 rounded-full`}
+                             style={{ width: `${(cur * 100).toFixed(0)}%` }} />
+                        <div className="absolute left-0 top-0 h-full bg-white/20 rounded-full border border-white/30"
+                             style={{ width: `${(pred * 100).toFixed(0)}%` }} />
+                      </div>
+                      <span className={`text-[9px] font-mono w-8 text-right shrink-0 ${colors[i]}`}>
+                        {(pred * 100).toFixed(0)}%
+                      </span>
+                      <span className={`text-[9px] font-mono w-8 shrink-0 ${delta > 0.01 ? "text-emerald-400" : delta < -0.01 ? "text-rose-400" : "text-gray-600"}`}>
+                        {delta >= 0 ? "+" : ""}{(delta * 100).toFixed(0)}
+                      </span>
+                    </div>
+                  );
+                })}
+                <div className="mt-1.5 text-[9px] text-gray-700 leading-relaxed">
+                  Solid bar = now · outline bar = predicted next 80 ticks · {predStats.samples}/{PRED_MAX_BUFFER} samples · 7→16→7 MLP · SGD lr={PRED_LR}
+                </div>
+              </div>
+            );
+          })()}
         </div>
 
         {/* Event log */}
