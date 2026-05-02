@@ -60,10 +60,10 @@ const NEIGHBORS: number[][] = Array.from({ length: N }, (_, i) => {
 // ===================== PHI NODE (Genetic Programming) =====================
 // Input vocabulary: x=self+memory(Ψ₁), y=other-species(Ψ₂), Ωf/m/s=memory timescales
 type NT = "const" | "input" | "input2" | "input_fast" | "input_mid" | "input_slow" | "op" | "cond";
-type Op = "+" | "-" | "*" | "/" | "tanh" | "sin";
+type Op = "+" | "-" | "*" | "/" | "tanh" | "sin" | "cos";
 interface PN { t: NT; val?: number; op?: Op; l?: PN; r?: PN; cond?: PN; tr?: PN; fl?: PN; }
 
-const OPS: Op[] = ["+", "-", "*", "/", "tanh", "sin"];
+const OPS: Op[] = ["+", "-", "*", "/", "tanh", "sin", "cos"];
 
 function mkNode(depth = 0): PN {
   if (depth >= 3) {
@@ -102,6 +102,7 @@ function evalNode(n: PN, x1: number, x2 = 0, omFast = 0, omMid = 0, omSlow = 0):
     if (n.op === "/") return l / (Math.abs(r) + 1e-6);
     if (n.op === "tanh") return Math.tanh(l);
     if (n.op === "sin") return Math.sin(l);
+    if (n.op === "cos") return Math.cos(l);
   }
   if (n.t === "cond") return evalNode(n.cond!, x1, x2, omFast, omMid, omSlow) > 0 ? evalNode(n.tr!, x1, x2, omFast, omMid, omSlow) : evalNode(n.fl!, x1, x2, omFast, omMid, omSlow);
   return 0;
@@ -123,7 +124,7 @@ function descNode(n: PN, d = 0): string {
   if (n.t === "input_mid") return "Ωm";
   if (n.t === "input_slow") return "Ωs";
   if (n.t === "op") {
-    if (n.op === "tanh" || n.op === "sin") return `${n.op}(${descNode(n.l!, d + 1)})`;
+    if (n.op === "tanh" || n.op === "sin" || n.op === "cos") return `${n.op}(${descNode(n.l!, d + 1)})`;
     return `(${descNode(n.l!, d + 1)}${n.op}${descNode(n.r!, d + 1)})`;
   }
   return `[${descNode(n.cond!, d + 1)}>0?${descNode(n.tr!, d + 1)}:${descNode(n.fl!, d + 1)}]`;
@@ -334,12 +335,17 @@ function sigDistance(a: InvariantSig, b: InvariantSig): number {
 }
 
 function sigLabel(sig: InvariantSig): string {
-  if (sig.spatialOrder > 0.65 && sig.stability > 0.65) return "Crystal Law";
-  if (sig.spatialOrder < 0.35 && sig.stability > 0.65) return "Plasma Law";
-  if (sig.energyRatio > 0.65 && sig.stability < 0.4)  return "Wave Law";
-  if (sig.energyRatio < 0.35 && sig.stability > 0.55) return "Static Law";
-  if (sig.spatialOrder > 0.5 && sig.energyRatio > 0.5) return "Vortex Law";
-  if (sig.meanAbs > 6)                                 return "Dense Law";
+  if (sig.stability > 0.85 && sig.energyRatio < 0.15)              return "Ice Law";
+  if (sig.spatialOrder > 0.70 && sig.stability > 0.65)             return "Crystal Law";
+  if (sig.spatialOrder < 0.30 && sig.stability > 0.70)             return "Plasma Law";
+  if (sig.energyRatio > 0.70 && sig.stability < 0.35)              return "Wave Law";
+  if (sig.energyRatio < 0.30 && sig.stability > 0.60)              return "Static Law";
+  if (sig.spatialOrder > 0.55 && sig.energyRatio > 0.55)           return "Vortex Law";
+  if (sig.stability < 0.20 && sig.spatialOrder > 0.45)             return "Chaos Law";
+  if (sig.energyRatio > 0.45 && sig.spatialOrder < 0.45)           return "Fluid Law";
+  if (sig.meanAbs > 7)                                              return "Dense Law";
+  if (sig.spatialOrder > 0.60 && sig.stability < 0.40)             return "Turbulent Law";
+  if (sig.stability > 0.70 && sig.spatialOrder > 0.40 && sig.spatialOrder < 0.60) return "Laminar Law";
   return "Emergent Law";
 }
 
@@ -1002,6 +1008,59 @@ function SparkLine({ data }: { data: number[] }) {
   );
 }
 
+// ===================== MULTI-METRIC SPARKLINE =====================
+function MultiSparkLine({ fitness, complexity, stability }: {
+  fitness: number[]; complexity: number[]; stability: number[];
+}) {
+  const all = [...fitness, ...complexity, ...stability];
+  if (all.length < 3) return (
+    <p className="text-[10px] text-gray-600 text-center py-2">Run more universes to see the trend</p>
+  );
+  const W = 400, H = 60, pad = 6;
+  const gMin = Math.min(...all);
+  const gMax = Math.max(...all, gMin + 0.01);
+  const n = Math.max(fitness.length, complexity.length, stability.length);
+
+  const toXY = (arr: number[], i: number): [number, number] => {
+    const x = pad + (arr.length <= 1 ? 0 : (i / (arr.length - 1))) * (W - pad * 2);
+    const y = H - pad - 12 - ((arr[i] - gMin) / (gMax - gMin)) * (H - pad * 2 - 12);
+    return [x, y];
+  };
+  const mkPts = (arr: number[]) =>
+    arr.map((_, i) => toXY(arr, i).map(v => v.toFixed(1)).join(",")).join(" ");
+  const lastLabel = (arr: number[], color: string, dy = 0) => {
+    if (!arr.length) return null;
+    const [lx, ly] = toXY(arr, arr.length - 1);
+    return (
+      <text x={Math.min(lx + 4, W - 26)} y={ly + dy} fontSize="7" fill={color}>
+        {(arr[arr.length - 1] * 100).toFixed(0)}%
+      </text>
+    );
+  };
+
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} className="w-full" style={{ height: H }}>
+      {/* Legend */}
+      <text x={pad}      y={pad + 6} fontSize="7" fill="#34d399">■ fitness</text>
+      <text x={pad + 44} y={pad + 6} fontSize="7" fill="#a78bfa">■ complexity</text>
+      <text x={pad + 102} y={pad + 6} fontSize="7" fill="#67e8f9">■ stability</text>
+      <text x={W - pad}  y={pad + 6} fontSize="7" fill="#4b5563" textAnchor="end">U{n}</text>
+      {/* Series */}
+      {fitness.length    >= 2 && <polyline points={mkPts(fitness)}    fill="none" stroke="#34d399" strokeWidth="1.5" strokeLinejoin="round" />}
+      {complexity.length >= 2 && <polyline points={mkPts(complexity)} fill="none" stroke="#a78bfa" strokeWidth="1.5" strokeLinejoin="round" />}
+      {stability.length  >= 2 && <polyline points={mkPts(stability)}  fill="none" stroke="#67e8f9" strokeWidth="1.5" strokeLinejoin="round" />}
+      {/* End-point dots */}
+      {fitness.length    > 0 && (() => { const [x, y] = toXY(fitness,    fitness.length - 1);    return <circle cx={x} cy={y} r="2.5" fill="#34d399" />; })()}
+      {complexity.length > 0 && (() => { const [x, y] = toXY(complexity, complexity.length - 1); return <circle cx={x} cy={y} r="2.5" fill="#a78bfa" />; })()}
+      {stability.length  > 0 && (() => { const [x, y] = toXY(stability,  stability.length - 1);  return <circle cx={x} cy={y} r="2.5" fill="#67e8f9" />; })()}
+      {lastLabel(fitness,    "#34d399",  0)}
+      {lastLabel(complexity, "#a78bfa",  8)}
+      {lastLabel(stability,  "#67e8f9", -6)}
+      <text x={pad} y={H - 1} fontSize="7" fill="#4b5563">U1</text>
+    </svg>
+  );
+}
+
 // ===================== UI COMPONENTS =====================
 interface VisStats {
   universe: number; generation: number;
@@ -1156,6 +1215,7 @@ export default function UniverseSimulation() {
   const seenFormulasRef = useRef<Map<string, number>>(new Map());
   const universePeakFitnessRef = useRef(0);
   const universePeakComplexityRef = useRef(0);
+  const universePeakStabilityRef = useRef(0);
   const universeBestFormulaRef = useRef("");
   const barrierRef = useRef<BarrierField | null>(null);
   const barrierCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -1193,6 +1253,8 @@ export default function UniverseSimulation() {
   const [librarySnapshot, setLibrarySnapshot] = useState<LegacyRule[]>([]);
   const [lawsSnapshot, setLawsSnapshot] = useState<DiscoveredLaw[]>([]);
   const [universeHistory, setUniverseHistory] = useState<number[]>([]);
+  const [complexityHistory, setComplexityHistory] = useState<number[]>([]);
+  const [stabilityHistory, setStabilityHistory] = useState<number[]>([]);
   const [stats, setStats] = useState<VisStats>({
     universe: 1, generation: 0, SI: 100, ESR: 0, ED: 0, Ep: 0, Ek: 0, Et: 0,
     meanSpeed: 0, energyRatio: 0, complexity: 0, fitness: 0,
@@ -1335,6 +1397,7 @@ export default function UniverseSimulation() {
           // Track per-universe peaks
           if (metrics.fitness > universePeakFitnessRef.current) universePeakFitnessRef.current = metrics.fitness;
           if (metrics.complexity > universePeakComplexityRef.current) universePeakComplexityRef.current = metrics.complexity;
+          if (metrics.sig.stability > universePeakStabilityRef.current) universePeakStabilityRef.current = metrics.sig.stability;
           if (bestFormula) universeBestFormulaRef.current = bestFormula;
         }
 
@@ -1494,6 +1557,13 @@ export default function UniverseSimulation() {
             agentCount: agentsRef.current.length,
             laws: discoveredLawsRef.current.filter(l => l.matchCount >= LAW_MATCHES).length,
             formula: bestFormula.slice(0, 80),
+            // Richer invariant metrics
+            stability:    Math.round(bestMetrics.sig.stability    * 1000) / 1000,
+            spatialOrder: Math.round(bestMetrics.sig.spatialOrder * 1000) / 1000,
+            energyRatio:  Math.round(bestMetrics.energyRatio      * 1000) / 1000,
+            stableCells:  patternsRef.current ? aliveStableCount(patternsRef.current) : 0,
+            weatherActive: weatherRef.current ? weatherStats(weatherRef.current).activeCount : 0,
+            barrierCross:  barrierRef.current ? Math.round(barrierRef.current.cross * 1000) / 1000 : 0,
           };
           fetch("/api/observe", {
             method: "POST",
@@ -1602,6 +1672,8 @@ export default function UniverseSimulation() {
 
           // Push peak fitness to sparkline history
           setUniverseHistory(h => [...h, universePeakFitnessRef.current].slice(-MAX_HISTORY));
+          setComplexityHistory(h => [...h, universePeakComplexityRef.current].slice(-MAX_HISTORY));
+          setStabilityHistory(h => [...h, universePeakStabilityRef.current].slice(-MAX_HISTORY));
 
           // Advance to next universe
           universeRef.current++;
@@ -1611,6 +1683,7 @@ export default function UniverseSimulation() {
           // Reset per-universe peak trackers
           universePeakFitnessRef.current = 0;
           universePeakComplexityRef.current = 0;
+          universePeakStabilityRef.current = 0;
           universeBestFormulaRef.current = "";
           // Re-seed population: top survivor stays, others are fresh + one legacy injection
           const topSub = popRef.current[0];
@@ -1795,7 +1868,7 @@ export default function UniverseSimulation() {
   const clearLibrary = useCallback(() => {
     legacyRef.current = []; discoveredLawsRef.current = [];
     saveLegacy([]); saveLaws([]);
-    setLibrarySnapshot([]); setLawsSnapshot([]); setUniverseHistory([]);
+    setLibrarySnapshot([]); setLawsSnapshot([]); setUniverseHistory([]); setComplexityHistory([]); setStabilityHistory([]);
     setStats(s => ({ ...s, legacyCount: 0, legacySeeded: false, lawCount: 0 }));
   }, []);
 
@@ -2451,10 +2524,10 @@ export default function UniverseSimulation() {
           </div>
         )}
 
-        {/* Fitness history graph */}
+        {/* Multi-metric history graph */}
         <div className="mt-3 bg-gray-900/60 border border-gray-800 rounded-xl px-3 pt-2 pb-1">
-          <p className="text-[10px] text-gray-500 mb-1 font-mono">Fitness trend across universes</p>
-          <SparkLine data={universeHistory} />
+          <p className="text-[10px] text-gray-500 mb-1 font-mono">Peak metrics across universes</p>
+          <MultiSparkLine fitness={universeHistory} complexity={complexityHistory} stability={stabilityHistory} />
         </div>
 
         {/* Current invariant signature */}

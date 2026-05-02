@@ -12,6 +12,7 @@ const clerkPubKey = publishableKeyFromHost(
 
 const clerkProxyUrl = import.meta.env.VITE_CLERK_PROXY_URL;
 const basePath = import.meta.env.BASE_URL.replace(/\/$/, "");
+const INVITE_CODE = (import.meta.env.VITE_INVITE_CODE as string | undefined) ?? "";
 
 // Detect Clerk JS load failures (unhandled promise rejection) and flip a flag
 // so the app can fall back gracefully without crashing.
@@ -96,6 +97,49 @@ function SignInPage() {
 }
 
 function SignUpPage() {
+  const [code, setCode] = useState("");
+  const [codeAccepted, setCodeAccepted] = useState(!INVITE_CODE);
+  const [codeErr, setCodeErr] = useState("");
+
+  if (!codeAccepted) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0a0a12] px-4">
+        <div className="font-mono text-center w-full max-w-xs">
+          <div className="text-2xl text-purple-300 tracking-wider mb-1">⬡ YUNABI</div>
+          <div className="text-xs text-slate-600 tracking-widest uppercase mb-8">Invite Required</div>
+          <p className="text-slate-500 text-xs mb-5 leading-relaxed">
+            This instance requires an invite code to create an account.
+          </p>
+          <input
+            value={code}
+            onChange={e => { setCode(e.target.value); setCodeErr(""); }}
+            onKeyDown={e => {
+              if (e.key === "Enter") {
+                if (code === INVITE_CODE) setCodeAccepted(true);
+                else setCodeErr("Invalid invite code.");
+              }
+            }}
+            placeholder="enter invite code"
+            className="bg-[#1e1e2e] border border-purple-900/40 text-slate-200 text-xs px-3 py-2 rounded-lg font-mono w-full text-center outline-none focus:border-purple-500 mb-2"
+          />
+          {codeErr && <div className="text-red-400 text-xs mb-2">{codeErr}</div>}
+          <button
+            onClick={() => {
+              if (code === INVITE_CODE) setCodeAccepted(true);
+              else setCodeErr("Invalid invite code.");
+            }}
+            className="w-full px-4 py-2 bg-purple-700 hover:bg-purple-600 text-white text-xs rounded-lg font-mono transition-all mb-4"
+          >
+            Continue →
+          </button>
+          <a href={basePath || "/"} className="text-slate-600 text-xs hover:text-slate-400">
+            ← Back
+          </a>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex min-h-screen items-center justify-center bg-[#0a0a12] px-4">
       <div className="w-full max-w-md">
@@ -164,7 +208,7 @@ function AdminStatCard({ label, link }: { label: string; link: string }) {
   const [data, setData] = useState<Record<string, unknown> | null>(null);
 
   useEffect(() => {
-    fetch(link).then(r => r.json()).then(setData).catch(() => {});
+    fetch(link, { credentials: "include" }).then(r => r.json()).then(setData).catch(() => {});
   }, [link]);
 
   return (
@@ -188,39 +232,149 @@ function AdminStatCard({ label, link }: { label: string; link: string }) {
   );
 }
 
+interface UserRecord {
+  id: string;
+  email: string;
+  firstName: string | null;
+  lastName: string | null;
+  role: string | null;
+  createdAt: number;
+}
+
+function UserManagementPanel() {
+  const [users, setUsers] = useState<UserRecord[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [msg, setMsg] = useState("");
+
+  const load = () => {
+    setLoading(true);
+    fetch("/api/admin/users", { credentials: "include" })
+      .then(r => r.json())
+      .then(d => { setUsers(d.users ?? []); setLoading(false); })
+      .catch(() => setLoading(false));
+  };
+
+  useEffect(() => { load(); }, []);
+
+  const setRole = async (userId: string, role: string | null) => {
+    setMsg("");
+    const r = await fetch(`/api/admin/users/${userId}/role`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify({ role }),
+    });
+    const d = await r.json();
+    setMsg(r.ok ? (d.message ?? "Updated") : (d.error ?? "Failed"));
+    if (r.ok) load();
+  };
+
+  return (
+    <div className="p-4 border border-purple-900/30 rounded-lg bg-purple-950/10">
+      <div className="text-xs text-purple-400 uppercase tracking-wider mb-3 flex items-center justify-between">
+        <span>Users</span>
+        <button onClick={load} className="text-[10px] text-slate-600 hover:text-slate-400 transition-colors">
+          ↺ Refresh
+        </button>
+      </div>
+      {loading ? (
+        <div className="text-xs text-slate-700 py-2">Loading users…</div>
+      ) : users.length === 0 ? (
+        <div className="text-xs text-slate-700 py-2">No users found.</div>
+      ) : (
+        <div className="space-y-1.5">
+          {users.map(u => (
+            <div key={u.id} className="flex items-center justify-between text-xs border border-slate-800/60 rounded px-2.5 py-1.5 bg-slate-900/30">
+              <div className="min-w-0">
+                <div className="text-slate-300 truncate">{u.email}</div>
+                <div className="text-slate-600 text-[10px]">
+                  {u.role === "admin" ? "⬡ admin" : "user"}
+                  {u.firstName ? ` · ${u.firstName}` : ""}
+                </div>
+              </div>
+              {u.role === "admin" ? (
+                <button
+                  onClick={() => setRole(u.id, null)}
+                  className="ml-2 shrink-0 text-[10px] px-2 py-0.5 border border-red-900/40 text-red-400 hover:border-red-500 rounded transition-all"
+                >
+                  Revoke
+                </button>
+              ) : (
+                <button
+                  onClick={() => setRole(u.id, "admin")}
+                  className="ml-2 shrink-0 text-[10px] px-2 py-0.5 border border-amber-900/40 text-amber-400 hover:border-amber-500 rounded transition-all"
+                >
+                  Make Admin
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+      {msg && (
+        <div className="text-[10px] text-purple-300 mt-2 border border-purple-900/30 rounded px-2 py-1 bg-purple-950/20">
+          {msg}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function AdminDashboard() {
   const { user } = useUser();
   const { signOut } = useClerk();
 
   return (
-    <div className="min-h-screen bg-[#0a0a12] p-8 font-mono">
-      <div className="max-w-4xl mx-auto">
+    <div className="min-h-screen bg-[#0a0a12] p-6 font-mono">
+      <div className="max-w-5xl mx-auto">
         <div className="flex items-center justify-between mb-8">
           <div>
             <div className="text-2xl text-purple-300 tracking-wider">⬡ Admin Panel</div>
             <div className="text-xs text-slate-600 mt-1">Yunabi Discovery Engine</div>
           </div>
           <div className="flex items-center gap-4">
-            <div className="text-xs text-slate-500">{user?.primaryEmailAddress?.emailAddress}</div>
+            <div className="text-xs text-slate-500 hidden sm:block">{user?.primaryEmailAddress?.emailAddress}</div>
+            <a
+              href={`${basePath}/universe`}
+              className="text-xs px-3 py-1.5 border border-purple-900/40 text-purple-400 hover:border-purple-500 rounded transition-all"
+            >
+              → Universe
+            </a>
             <button
               onClick={() => signOut()}
-              className="text-xs px-3 py-1.5 border border-purple-900/40 text-purple-400 hover:border-purple-500 rounded transition-all"
+              className="text-xs px-3 py-1.5 border border-slate-800 text-slate-400 hover:border-slate-600 rounded transition-all"
             >
               Sign Out
             </button>
           </div>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+
+        {/* Stats row */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
           <AdminStatCard label="Training Dataset" link="/api/observations/stats" />
           <div className="p-4 border border-purple-900/30 rounded-lg bg-purple-950/10">
-            <div className="text-xs text-purple-400 uppercase tracking-wider mb-3">Actions</div>
+            <div className="text-xs text-purple-400 uppercase tracking-wider mb-3">Export & Inspect</div>
             <div className="flex flex-col gap-2">
               <a
-                href="/api/observations/export"
+                href="/api/observations/export?format=jsonl"
                 target="_blank"
                 className="text-xs px-3 py-1.5 border border-fuchsia-900/40 text-fuchsia-300 hover:border-fuchsia-500 rounded transition-all text-center"
               >
-                ↓ Export JSONL Training Data
+                ↓ Export JSONL (fine-tune)
+              </a>
+              <a
+                href="/api/observations/export?format=csv"
+                target="_blank"
+                className="text-xs px-3 py-1.5 border border-emerald-900/40 text-emerald-300 hover:border-emerald-500 rounded transition-all text-center"
+              >
+                ↓ Export CSV (analysis)
+              </a>
+              <a
+                href="/api/observations/by-universe"
+                target="_blank"
+                className="text-xs px-3 py-1.5 border border-slate-800 text-slate-400 hover:border-slate-600 rounded transition-all text-center"
+              >
+                Per-Universe Summary →
               </a>
               <a
                 href="/api/observations"
@@ -232,12 +386,9 @@ function AdminDashboard() {
             </div>
           </div>
         </div>
-        <div className="p-4 border border-purple-900/30 rounded-lg bg-purple-950/10">
-          <div className="text-xs text-purple-400 uppercase tracking-wider mb-3">Navigation</div>
-          <a href={`${basePath}/universe`} className="text-xs text-purple-300 hover:text-purple-200 underline underline-offset-2">
-            → View Universe
-          </a>
-        </div>
+
+        {/* User management */}
+        <UserManagementPanel />
       </div>
     </div>
   );
