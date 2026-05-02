@@ -1264,6 +1264,8 @@ export default function UniverseSimulation() {
   const pitchRef = useRef(0.28);
 
   const runningRef = useRef(true);
+  const speedRef = useRef(1);
+  const [speed, setSpeed] = useState(1);
   const tickRef = useRef(0);
   const genRef = useRef(0);
   const universeRef = useRef(0);
@@ -1440,6 +1442,8 @@ export default function UniverseSimulation() {
   // Main animation loop
   useEffect(() => {
     const loop = () => {
+      const _steps = speedRef.current;
+      for (let _s = 0; _s < _steps; _s++) {
       if (runningRef.current && popRef.current.length > 0) {
         tickRef.current++;
         let bestF = -1, bestMetrics: Metrics | null = null, bestFormula = "";
@@ -1677,14 +1681,15 @@ export default function UniverseSimulation() {
           predLastVecRef.current = vec;
         }
 
-        if (!dragRef.current.active) rotYRef.current += 0.005;
-
-        const ctx = threeRef.current;
-        if (ctx) {
-          ctx.pivot.rotation.x = pitchRef.current;
-          updateScene(ctx, combinedRef.current, combined2Ref.current, rotYRef.current, agentsRef.current);
-        } else if (canvasRef.current) {
-          drawLattice2D(canvasRef.current, combinedRef.current, combined2Ref.current, agentsRef.current);
+        if (_s === _steps - 1) {
+          if (!dragRef.current.active) rotYRef.current += 0.005;
+          const ctx = threeRef.current;
+          if (ctx) {
+            ctx.pivot.rotation.x = pitchRef.current;
+            updateScene(ctx, combinedRef.current, combined2Ref.current, rotYRef.current, agentsRef.current);
+          } else if (canvasRef.current) {
+            drawLattice2D(canvasRef.current, combinedRef.current, combined2Ref.current, agentsRef.current);
+          }
         }
 
         // Evolve population every generation
@@ -1872,10 +1877,14 @@ export default function UniverseSimulation() {
           });
         }
       } else {
-        if (!dragRef.current.active) rotYRef.current += 0.002;
-        const ctx = threeRef.current;
-        if (ctx) { ctx.pivot.rotation.y = rotYRef.current; ctx.pivot.rotation.x = pitchRef.current; ctx.renderer.render(ctx.scene, ctx.camera); }
+        if (_s === _steps - 1) {
+          if (!dragRef.current.active) rotYRef.current += 0.002;
+          const ctx = threeRef.current;
+          if (ctx) { ctx.pivot.rotation.y = rotYRef.current; ctx.pivot.rotation.x = pitchRef.current; ctx.renderer.render(ctx.scene, ctx.camera); }
+        }
+        break;
       }
+      } // end speed loop
       frameRef.current = requestAnimationFrame(loop);
     };
     frameRef.current = requestAnimationFrame(loop);
@@ -1968,6 +1977,27 @@ export default function UniverseSimulation() {
     }
     setInjectFlash(true);
     setTimeout(() => setInjectFlash(false), 800);
+  }, []);
+
+  const chaosInject = useCallback(() => {
+    if (popRef.current.length === 0) return;
+    const STRENGTH = 12;
+    for (const sub of popRef.current) {
+      for (const o of sub.obs) {
+        for (let i = 0; i < N; i++) {
+          o[i] = Math.max(-20, Math.min(20, o[i] + (Math.random() * 2 - 1) * STRENGTH));
+        }
+      }
+    }
+    setInjectFlash(true);
+    setTimeout(() => setInjectFlash(false), 800);
+  }, []);
+
+  const cycleSpeed = useCallback(() => {
+    const steps = [1, 2, 4, 8];
+    const next = steps[(steps.indexOf(speedRef.current) + 1) % steps.length];
+    speedRef.current = next;
+    setSpeed(next);
   }, []);
 
   useEffect(() => {
@@ -2430,6 +2460,12 @@ export default function UniverseSimulation() {
         <div className="mt-3 flex flex-wrap gap-2 justify-center">
           <button onClick={togglePause} className="px-4 py-2 rounded text-sm font-medium bg-gray-700 hover:bg-gray-600 border border-gray-600 transition-all">
             {running ? "⏸ Pause" : "▶ Resume"}<span className="text-xs text-gray-400 ml-1">[Space]</span>
+          </button>
+          <button onClick={cycleSpeed} className="px-4 py-2 rounded text-sm font-medium bg-gray-800 hover:bg-gray-700 border border-gray-600 transition-all tabular-nums">
+            ⏩ {speed}×
+          </button>
+          <button onClick={chaosInject} className="px-4 py-2 rounded text-sm font-medium bg-rose-900 hover:bg-rose-800 border border-rose-700 text-rose-100 transition-all">
+            ⚡ Chaos
           </button>
           <button onClick={() => { setShowPresets(p => !p); setShowLibrary(false); setShowLaws(false); setShowChronicle(false); setShowAbout(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showPresets ? "bg-violet-800 border-violet-600 text-violet-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
             ⚗ Inject Rule
