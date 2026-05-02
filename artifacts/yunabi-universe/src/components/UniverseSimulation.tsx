@@ -598,6 +598,8 @@ interface VisStats {
   weatherActive?: number; weatherKinds?: string[];
   stableCells?: number; oldestAge?: number; longestStreak?: number;
   newBursts?: number; noveltyDrought?: number;
+  // Multi-rule blend
+  ruleFormulas?: string[]; ruleFitnesses?: number[]; ruleWeights?: number[][];
 }
 
 function Pill({ label, value, color = "text-gray-100" }: { label: string; value: string; color?: string }) {
@@ -889,6 +891,13 @@ export default function UniverseSimulation() {
             lawCount: confirmedLaws, sig: m.sig,
             revivals: revivalsRef.current,
             events: eventsRef.current.slice(-20),
+            ruleFormulas: popRef.current.map(sub =>
+              sub.rules.length > 1
+                ? sub.rules.map((r, j) => `${sub.weights[j].toFixed(1)}·${descNode(r)}`).join(" + ")
+                : descNode(sub.rules[0])
+            ),
+            ruleFitnesses: [...fitnessScoresRef.current],
+            ruleWeights: popRef.current.map(sub => [...sub.weights]),
             ...((): Partial<VisStats> => {
               const br = barrierRef.current;
               if (!br) return {};
@@ -1153,6 +1162,49 @@ export default function UniverseSimulation() {
             <Pill label="Polarity ⇋"  value={String(stats.barrierFlips ?? 0)}                                color="text-fuchsia-300" />
           </div>
         </div>
+
+        {/* Multi-rule blend panel */}
+        {(stats.ruleFormulas?.length ?? 0) > 0 && (() => {
+          const fArr = stats.ruleFitnesses ?? [];
+          const fMax = Math.max(...fArr, 0.001);
+          const bestIdx = fArr.indexOf(Math.max(...fArr));
+          return (
+            <div className="mt-3 p-3 bg-gray-900/60 border border-gray-800 rounded-lg">
+              <div className="text-[10px] text-gray-500 uppercase tracking-wider mb-2">
+                Multi-Rule Blend · {stats.ruleFormulas?.length ?? 0} competing candidates
+              </div>
+              <div className="space-y-1.5">
+                {(stats.ruleFormulas ?? []).map((formula, i) => {
+                  const fit = fArr[i] ?? 0;
+                  const pct = fMax > 0 ? fit / fMax : 0;
+                  const isBest = i === bestIdx;
+                  return (
+                    <div key={i} className="flex items-center gap-2">
+                      <span className={`text-[10px] font-bold w-4 shrink-0 ${isBest ? "text-amber-300" : "text-gray-600"}`}>
+                        {isBest ? "★" : `R${i + 1}`}
+                      </span>
+                      <div className="relative flex-1 bg-gray-800 rounded h-4 overflow-hidden">
+                        <div
+                          className={`absolute left-0 top-0 h-full rounded transition-all duration-500 ${isBest ? "bg-violet-700/70" : "bg-gray-700/60"}`}
+                          style={{ width: `${(pct * 100).toFixed(1)}%` }}
+                        />
+                        <span className="absolute inset-0 flex items-center px-2 text-[9px] font-mono text-gray-200 truncate">
+                          {formula}
+                        </span>
+                      </div>
+                      <span className={`text-[10px] font-mono w-10 text-right shrink-0 ${isBest ? "text-amber-300" : "text-gray-500"}`}>
+                        {(fit * 100).toFixed(1)}%
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="mt-1.5 text-[9px] text-gray-600">
+                Best formula drives the field · every {20} ticks bottom half is replaced by mutants of top 2
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Event log */}
         {(stats.events?.length ?? 0) > 0 && (
