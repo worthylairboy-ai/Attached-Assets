@@ -39,6 +39,8 @@ const NEIGHBOR_K = 0.14;        // spatial Laplacian coupling (field locality)
 // Law discovery
 const SIG_THRESHOLD = 0.22;  // invariant signature similarity threshold
 const LYAP_EPSILON  = 1e-3;  // shadow-field perturbation magnitude (Benettin method)
+const CHI_WINDOW       = 50;   // susceptibility χ rolling window for phase transition detection
+const CHI_SPIKE_FACTOR = 2.5;  // χ must exceed 2.5× rolling baseline to register a transition
 const LAW_MATCHES = 2;       // universe matches needed to confirm a law
 
 // Universe lifecycle
@@ -784,6 +786,8 @@ interface UniverseRecord {
   revivals: number;
   totalEvents: number;
   endedAt: number; // wall clock ms
+  phaseTransitions?: number;  // χ-spike phase transitions detected this epoch
+  peakLyapunov?: number;      // most extreme λ₁ value seen (signed; >0 = chaotic)
 }
 
 function mergeLegacy(existing: LegacyRule[], incoming: LegacyRule[]): LegacyRule[] {
@@ -1175,6 +1179,7 @@ interface VisStats {
   agentCount?: number;
   agentOldest?: number;
   agentLineages?: number;
+  chiValue?: number;  // current susceptibility χ = Var(|field|) / Mean|field|
 }
 
 function Pill({ label, value, color = "text-gray-100" }: { label: string; value: string; color?: string }) {
@@ -1390,6 +1395,13 @@ export default function UniverseSimulation() {
   const lyapCountRef   = useRef(0);
   const lyapBestIdxRef = useRef(-1);
   const [lyapunov, setLyapunov] = useState<number | null>(null);
+  // ── Pareto GP: per-sublat EMA objectives (fitness tracked separately in fitnessScoresRef) ──
+  const complexityScoresRef = useRef<number[]>(new Array(POP_SIZE).fill(0));
+  const noveltyScoresRef    = useRef<number[]>(new Array(POP_SIZE).fill(0));
+  // ── Phase transition detector ──
+  const chiHistRef         = useRef<number[]>([]);
+  const phaseTransCountRef = useRef(0);
+  const lyapPeakRef        = useRef(0); // most extreme λ₁ seen this epoch (signed)
 
   const [running, setRunning] = useState(true);
   const [observerText, setObserverText] = useState<string>("");
@@ -1545,7 +1557,9 @@ export default function UniverseSimulation() {
           const seenCount = seenFormulasRef.current.get(formulaKey) ?? 0;
           const noveltyBonus = seenCount === 0 ? 0.08 : Math.max(0, 0.05 * Math.exp(-seenCount * 0.08));
           const effectiveFitness = Math.min(1, metrics.fitness + noveltyBonus);
-          fitnessScoresRef.current[i] = (fitnessScoresRef.current[i] ?? 0) * 0.9 + effectiveFitness * 0.1;
+          fitnessScoresRef.current[i]   = (fitnessScoresRef.current[i]   ?? 0) * 0.9 + effectiveFitness    * 0.1;
+          complexityScoresRef.current[i] = (complexityScoresRef.current[i] ?? 0) * 0.9 + metrics.complexity * 0.1;
+          noveltyScoresRef.current[i]    = (noveltyScoresRef.current[i]    ?? 0) * 0.9 + noveltyBonus       * 0.1;
           if (metrics.fitness > bestF) {
             bestF = metrics.fitness; bestMetrics = metrics; bestIdx = i;
             combinedRef.current = combined; combined2Ref.current = combined2;
@@ -1599,6 +1613,32 @@ export default function UniverseSimulation() {
             if (lyapCountRef.current % 20 === 0) setLyapunov(lyapSumRef.current / lyapCountRef.current);
           } else {
             lyapShadowRef.current = null; // diverged/collapsed — reinit next tick
+          }
+        }
+
+        // ── Phase transition detector (susceptibility χ = Var(|field|) / Mean|field|) ──────────
+        {
+          const field = combinedRef.current;
+          let sumAbs = 0, sumSq = 0;
+          for (let i = 0; i < N; i++) { const a = Math.abs(field[i]); sumAbs += a; sumSq += a * a; }
+          const meanAbs = sumAbs / N;
+          const chi = meanAbs > 0.01 ? (sumSq / N - meanAbs * meanAbs) / meanAbs : 0;
+          chiHistRef.current.push(chi);
+          if (chiHistRef.current.length > CHI_WINDOW) chiHistRef.current.shift();
+          // Spike detection: compare current χ to first-half mean of the rolling window
+          if (chiHistRef.current.length >= 10) {
+            const half = Math.floor(chiHistRef.current.length / 2);
+            const baseline = chiHistRef.current.slice(0, half).reduce((s, v) => s + v, 0) / half;
+            if (baseline > 0.01 && chi > baseline * CHI_SPIKE_FACTOR) {
+              phaseTransCountRef.current++;
+              const pct = ((chi / baseline - 1) * 100).toFixed(0);
+              eventsRef.current.push({ t: tickRef.current, type: "phase_transition",
+                description: `Phase transition · χ = ${chi.toFixed(2)} (+${pct}% above baseline)` });
+            }
+          }
+          // Track most extreme λ₁ (signed) seen this epoch
+          if (lyapunov !== null) {
+            if (Math.abs(lyapunov) > Math.abs(lyapPeakRef.current)) lyapPeakRef.current = lyapunov;
           }
         }
 
@@ -1827,9 +1867,32 @@ export default function UniverseSimulation() {
 
         // Evolve population every generation
         if (tickRef.current % TICKS_PER_GEN === 0) {
-          const scored = popRef.current.map((sub, i) => [sub, fitnessScoresRef.current[i]] as [SubLat, number]);
-          scored.sort((a, b) => b[1] - a[1]);
-          const survivors = scored.slice(0, 2).map(s => s[0]);
+          // ── Pareto multi-objective selection: (fitness, complexity, novelty) ──────────────────
+          // Builds a Pareto front: a candidate is "non-dominated" if no other candidate beats it
+          // on ALL three objectives simultaneously. This prevents premature convergence to any
+          // single axis (e.g. high fitness but zero complexity growth, as in Universe 5).
+          const candidates = popRef.current.map((sub, i) => ({
+            sub,
+            f: fitnessScoresRef.current[i]   ?? 0,
+            c: complexityScoresRef.current[i] ?? 0,
+            n: noveltyScoresRef.current[i]    ?? 0,
+          }));
+          const dominated = new Set<number>();
+          for (let a = 0; a < candidates.length; a++) {
+            for (let b = 0; b < candidates.length; b++) {
+              if (a === b) continue;
+              const ca = candidates[a], cb = candidates[b];
+              if (ca.f >= cb.f && ca.c >= cb.c && ca.n >= cb.n && (ca.f > cb.f || ca.c > cb.c || ca.n > cb.n))
+                dominated.add(b);
+            }
+          }
+          const front = candidates.filter((_, i) => !dominated.has(i));
+          front.sort((a, b) => b.f - a.f); // tiebreak by fitness within front
+          const allByFitness = [...candidates].sort((a, b) => b.f - a.f);
+          const survivors = [
+            front[0]?.sub ?? allByFitness[0].sub,
+            front[1]?.sub ?? allByFitness[1].sub,
+          ];
           // Update seen-formula counts for surviving rules
           for (const sub of survivors) {
             const key = descNode(sub.rules[0]);
@@ -1837,12 +1900,16 @@ export default function UniverseSimulation() {
           }
           const [eliteA, eliteB] = survivors;
           const newPop = [
-            eliteA,                                                 // elite A survives unchanged
-            eliteB,                                                 // elite B survives unchanged
+            eliteA,                                                 // Pareto elite A
+            eliteB,                                                 // Pareto elite B
             crossoverSub(eliteA, eliteB),                          // crossover offspring (novel gene splice)
             mutateSub(Math.random() < 0.5 ? eliteA : eliteB),     // roulette-selected mutant
           ];
-          popRef.current = newPop; fitnessScoresRef.current = new Array(newPop.length).fill(0); genRef.current++;
+          popRef.current = newPop;
+          fitnessScoresRef.current   = new Array(newPop.length).fill(0);
+          complexityScoresRef.current = new Array(newPop.length).fill(0);
+          noveltyScoresRef.current   = new Array(newPop.length).fill(0);
+          genRef.current++;
         }
 
         // ── Universe epoch transition ──
@@ -1860,6 +1927,8 @@ export default function UniverseSimulation() {
             revivals: revivalsRef.current,
             totalEvents: eventsRef.current.length,
             endedAt: Date.now(),
+            phaseTransitions: phaseTransCountRef.current,
+            peakLyapunov: lyapPeakRef.current,
           };
           const newChronicle = [...chronicleRef.current, record].slice(-MAX_CHRONICLE);
           chronicleRef.current = newChronicle;
@@ -1901,6 +1970,8 @@ export default function UniverseSimulation() {
           universePeakComplexityRef.current = 0;
           universePeakStabilityRef.current = 0;
           universeBestFormulaRef.current = "";
+          phaseTransCountRef.current = 0; // reset phase transition counter
+          lyapPeakRef.current = 0;        // reset peak Lyapunov tracker
           // Re-seed population: top survivor stays, others are fresh + one legacy injection
           const topSub = popRef.current[0];
           const newPop2: SubLat[] = [topSub];
@@ -1913,7 +1984,9 @@ export default function UniverseSimulation() {
           }
           while (newPop2.length < POP_SIZE) newPop2.push(mkSubLat());
           popRef.current = newPop2;
-          fitnessScoresRef.current = new Array(POP_SIZE).fill(0);
+          fitnessScoresRef.current    = new Array(POP_SIZE).fill(0);
+          complexityScoresRef.current  = new Array(POP_SIZE).fill(0);
+          noveltyScoresRef.current    = new Array(POP_SIZE).fill(0);
           eventsRef.current = [];
           // Reset predictor NN buffer on universe transition — dynamics change
           predBufferRef.current   = [];
@@ -1978,6 +2051,7 @@ export default function UniverseSimulation() {
                 noveltyDrought: noveltyDrought(pd, tickRef.current),
               };
             })(),
+            chiValue: chiHistRef.current.at(-1) ?? 0,
             ticksRemaining: UNIVERSE_LIFETIME - (tickRef.current % UNIVERSE_LIFETIME),
             universeProgress: (tickRef.current % UNIVERSE_LIFETIME) / UNIVERSE_LIFETIME,
           }));
@@ -2261,6 +2335,29 @@ export default function UniverseSimulation() {
                 {isChaotic ? '▲ CHAOTIC' : isStable ? '▼ STABLE' : '◈ EDGE OF CHAOS'}
               </span>
               <span className="text-[9px] text-gray-700 ml-auto font-mono">Benettin shadow-field</span>
+            </div>
+          );
+        })()}
+
+        {/* Phase transition susceptibility χ */}
+        {stats.chiValue !== undefined && (() => {
+          const chi = stats.chiValue!;
+          const isHigh = chi > 2, isMid = chi > 0.8;
+          const phaseCount = stats.events?.filter(e => e.type === "phase_transition").length ?? 0;
+          return (
+            <div className="mt-2 flex items-center gap-3 px-3 py-2 bg-gray-900/60 border border-gray-800 rounded-lg">
+              <span className="text-[10px] text-gray-500 uppercase tracking-wider font-semibold shrink-0">χ Susceptibility</span>
+              <span className={`text-base font-mono font-bold tabular-nums ${isHigh ? 'text-rose-400' : isMid ? 'text-amber-300' : 'text-cyan-400'}`}>
+                {chi.toFixed(3)}
+              </span>
+              <span className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${isHigh ? 'bg-rose-900/40 text-rose-200' : isMid ? 'bg-amber-900/40 text-amber-200' : 'bg-cyan-900/40 text-cyan-200'}`}>
+                {isHigh ? '↑ DISORDERED' : isMid ? '↔ TRANSITIONAL' : '↓ ORDERED'}
+              </span>
+              {phaseCount > 0 && (
+                <span className="text-[10px] text-fuchsia-300 font-mono ml-auto">
+                  {phaseCount} transition{phaseCount > 1 ? 's' : ''} detected
+                </span>
+              )}
             </div>
           );
         })()}
@@ -2770,6 +2867,17 @@ export default function UniverseSimulation() {
                       <div className="text-[10px]"><span className="text-gray-500">Gens</span> <span className="text-gray-300 font-mono">{rec.generations}</span></div>
                       <div className="text-[10px]"><span className="text-gray-500">Revivals</span> <span className={`font-mono ${rec.revivals > 0 ? "text-rose-400" : "text-gray-500"}`}>{rec.revivals}</span></div>
                       <div className="text-[10px]"><span className="text-gray-500">Events</span> <span className="text-sky-300 font-mono">{rec.totalEvents}</span></div>
+                      {rec.phaseTransitions !== undefined && (
+                        <div className="text-[10px]"><span className="text-gray-500">Phase Δ</span> <span className="text-fuchsia-300 font-mono">{rec.phaseTransitions}</span></div>
+                      )}
+                      {rec.peakLyapunov !== undefined && (
+                        <div className="text-[10px]">
+                          <span className="text-gray-500">λ₁ peak</span>{' '}
+                          <span className={`font-mono ${rec.peakLyapunov > 0.05 ? 'text-rose-300' : rec.peakLyapunov < -0.05 ? 'text-cyan-300' : 'text-amber-300'}`}>
+                            {rec.peakLyapunov >= 0 ? '+' : ''}{rec.peakLyapunov.toFixed(3)}
+                          </span>
+                        </div>
+                      )}
                     </div>
                     <p className="text-[9px] font-mono text-purple-400 truncate">φ = {rec.bestFormula || "—"}</p>
                   </div>
