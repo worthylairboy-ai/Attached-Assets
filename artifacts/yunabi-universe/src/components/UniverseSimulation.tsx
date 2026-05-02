@@ -26,6 +26,9 @@ const PERM_M   = 3;          // embedding dimension for permutation entropy (m=3
 const PERM_BUF = 40;         // rolling buffer of mean-field values for H_p estimation
 const XI_DMAX  = 8;          // max axial distance (cells) for spatial correlation length ξ
 const XI_NSAMP = 150;        // cell pairs sampled per distance level
+const QUAD_K     = 4;        // XY quadrants for transfer entropy / effective dimensionality
+const TRENT_BUF  = 32;       // quadrant history length (ticks)
+const TRENT_BINS = 4;        // histogram bins per quadrant for transfer entropy
 const MAX_LEGACY = 8;
 const MAX_HISTORY = 30;
 const MAX_LAWS = 8;
@@ -243,6 +246,111 @@ function spatialCorrLength(field: Float32Array, size: number): number {
     }
   }
   return corr[corr.length - 1] >= threshold ? XI_DMAX + 1 : 0.5;
+}
+
+// Quadrant names (XY halves; index = 2*(x≥H)|(y≥H))
+const QUAD_LABELS: readonly string[] = ['NW', 'SW', 'NE', 'SE'];
+
+// ── Quadrant means helper ─────────────────────────────────────────────────
+// Returns mean field value in each of the 4 XY quadrants (full Z depth).
+function quadrantMeans(field: Float32Array, size: number): number[] {
+  const H = size >> 1, S2 = size * size;
+  const sums = [0, 0, 0, 0], cnts = [0, 0, 0, 0];
+  for (let x = 0; x < size; x++) for (let y = 0; y < size; y++) for (let z = 0; z < size; z++) {
+    const q = ((x >= H) ? 2 : 0) | ((y >= H) ? 1 : 0);
+    sums[q] += field[x * S2 + y * size + z]; cnts[q]++;
+  }
+  return [sums[0]/cnts[0], sums[1]/cnts[1], sums[2]/cnts[2], sums[3]/cnts[3]];
+}
+
+// ── Transfer entropy T(A→B) — histogram estimator (Schreiber 2000) ───────
+// T(A→B) = H(B_t | B_{t−1}) − H(B_t | B_{t−1}, A_{t−1}).
+// Positive value means A's past carries info about B's future beyond B alone.
+function computeTransferEntropy(
+  hist: number[][], bins: number
+): { maxSrc: number; maxDst: number; maxBits: number; asymm: number } {
+  const K = QUAD_K, T = hist.length;
+  if (T < 6) return { maxSrc: 0, maxDst: 1, maxBits: 0, asymm: 0 };
+  const ranges = Array.from({ length: K }, (_, k) => {
+    const vals = hist.map(r => r[k]);
+    const mn = Math.min(...vals), mx = Math.max(...vals);
+    return { mn, span: (mx - mn) || 1e-10 };
+  });
+  const binOf = (v: number, k: number) =>
+    Math.min(bins - 1, Math.floor((v - ranges[k].mn) / ranges[k].span * bins));
+  const te: number[][] = Array.from({ length: K }, () => new Array(K).fill(0));
+  for (let a = 0; a < K; a++) for (let b = 0; b < K; b++) {
+    if (a === b) continue;
+    const p2 = new Array(bins * bins).fill(0);
+    const p3 = new Array(bins * bins * bins).fill(0);
+    for (let t = 1; t < T; t++) {
+      const bt  = binOf(hist[t][b],   b);
+      const bt1 = binOf(hist[t - 1][b], b);
+      const at1 = binOf(hist[t - 1][a], a);
+      p2[bt * bins + bt1]++;
+      p3[bt * bins * bins + bt1 * bins + at1]++;
+    }
+    const n = T - 1;
+    const pbt1 = new Array(bins).fill(0);
+    for (let i = 0; i < bins; i++) for (let j = 0; j < bins; j++) pbt1[j] += p2[i * bins + j];
+    let H2 = 0;
+    for (let i = 0; i < bins; i++) for (let j = 0; j < bins; j++) {
+      const p = p2[i * bins + j] / n, pc = pbt1[j] / n;
+      if (p > 0 && pc > 0) H2 -= p * Math.log2(p / pc);
+    }
+    const pba = new Array(bins * bins).fill(0);
+    for (let i = 0; i < bins; i++) for (let j = 0; j < bins; j++) for (let l = 0; l < bins; l++)
+      pba[j * bins + l] += p3[i * bins * bins + j * bins + l];
+    let H3 = 0;
+    for (let i = 0; i < bins; i++) for (let j = 0; j < bins; j++) for (let l = 0; l < bins; l++) {
+      const p = p3[i * bins * bins + j * bins + l] / n, pc = pba[j * bins + l] / n;
+      if (p > 0 && pc > 0) H3 -= p * Math.log2(p / pc);
+    }
+    te[a][b] = Math.max(0, H2 - H3);
+  }
+  const totalOut = new Array(K).fill(0);
+  let maxBits = 0, maxSrc = 0, maxDst = 1;
+  for (let a = 0; a < K; a++) for (let b = 0; b < K; b++) if (a !== b) {
+    totalOut[a] += te[a][b];
+    if (te[a][b] > maxBits) { maxBits = te[a][b]; maxSrc = a; maxDst = b; }
+  }
+  return { maxSrc, maxDst, maxBits, asymm: Math.max(...totalOut) - Math.min(...totalOut) };
+}
+
+// ── Effective dimensionality — covariance participation ratio ─────────────
+// d_eff = Tr(C)² / Tr(C²)  where C is the QUAD_K×QUAD_K quadrant covariance.
+// Equals 1 when a single mode dominates; equals QUAD_K when all modes equal.
+function effectiveDim(hist: number[][]): number {
+  const T = hist.length;
+  if (T < 4) return 1;
+  const K = QUAD_K;
+  const means = Array.from({ length: K }, (_, k) => hist.reduce((s, r) => s + r[k], 0) / T);
+  const C: number[][] = Array.from({ length: K }, () => new Array(K).fill(0));
+  for (let i = 0; i < K; i++) for (let j = 0; j < K; j++)
+    for (let t = 0; t < T; t++) C[i][j] += (hist[t][i] - means[i]) * (hist[t][j] - means[j]);
+  const trC  = C.reduce((s, row, i) => s + row[i], 0);
+  let frob2  = 0;
+  for (let i = 0; i < K; i++) for (let j = 0; j < K; j++) frob2 += C[i][j] ** 2;
+  if (frob2 < 1e-14 || trC <= 0) return 1;
+  return Math.max(1, Math.min(K, (trC * trC) / frob2));
+}
+
+// ── Criticality Index — composite proximity-to-phase-transition score ─────
+// Inspired by Langton (1990) and Prokopenko et al. (2011).
+// Each sub-score is normalised to [0,1]:
+//   λ₁ → 1 near edge-of-chaos (|λ|≈0), 0 for strong chaos/order
+//   H_p → 1 near maximum complexity (H≈0.75), falls off at extremes
+//   ξ   → scales with long-range correlation (ξ / XI_DMAX)
+//   χ   → 1 when susceptibility ≈ 1.0 (near-critical peak)
+// Weights: λ₁ 35%, H_p 25%, ξ 25%, χ 15%
+function criticalityIndex(
+  lyap: number | null, hp: number | null, xi: number | null, chi: number
+): number {
+  const sL = lyap !== null ? Math.max(0, 1 - Math.abs(lyap) / 0.3) : 0.5;
+  const sH = hp   !== null ? Math.max(0, 1 - Math.abs(hp - 0.75) / 0.75) : 0.5;
+  const sX = xi   !== null ? Math.min(1, xi / XI_DMAX) : 0.5;
+  const sC = Math.max(0, 1 - Math.abs(chi - 1.0) / 2.0);
+  return 0.35 * sL + 0.25 * sH + 0.25 * sX + 0.15 * sC;
 }
 
 // ===================== NEURAL NETWORK RULES (Step 1) =====================
@@ -1576,6 +1684,22 @@ export default function UniverseSimulation() {
   const [permEnt, setPermEnt] = useState<number | null>(null);
   // ── Spatial correlation length ξ ──
   const [corrLength, setCorrLength] = useState<number | null>(null);
+  // Mirror refs for criticality index (avoid stale closure in tick loop)
+  const corrLengthRef  = useRef<number | null>(null);
+  const permEntRef     = useRef<number | null>(null);
+  // ── Quadrant history (transfer entropy + effective dimensionality) ──
+  const quadHistRef    = useRef<number[][]>([]);
+  // ── Lyapunov spectrum (λ₂, λ₃ — Benettin GSO vectors) ──
+  const lyapS2Ref      = useRef<Float32Array | null>(null);
+  const lyapS3Ref      = useRef<Float32Array | null>(null);
+  const lyapSum2Ref    = useRef(0);
+  const lyapSum3Ref    = useRef(0);
+  const lyapCnt2Ref    = useRef(0);
+  // ── Derived composite observables ──
+  const [critIdx,   setCritIdx]   = useState<number | null>(null);
+  const [transfEnt, setTransfEnt] = useState<{ src: number; dst: number; bits: number; asymm: number } | null>(null);
+  const [dEff,      setDEff]      = useState<number | null>(null);
+  const [ksEntropy, setKsEntropy] = useState<number | null>(null);
 
   const [running, setRunning] = useState(true);
   const [observerText, setObserverText] = useState<string>("");
@@ -1842,13 +1966,98 @@ export default function UniverseSimulation() {
           fieldMeanHistRef.current.push(sum / N);
           if (fieldMeanHistRef.current.length > PERM_BUF) fieldMeanHistRef.current.shift();
           if (tickRef.current % 10 === 0 && fieldMeanHistRef.current.length >= PERM_M) {
-            setPermEnt(permEntropyHP(fieldMeanHistRef.current, PERM_M));
+            const hp = permEntropyHP(fieldMeanHistRef.current, PERM_M);
+            permEntRef.current = hp;
+            setPermEnt(hp);
           }
         }
 
         // ── Spatial correlation length ξ (every 20 ticks — O(XI_DMAX × XI_NSAMP)) ──────
         if (tickRef.current % 20 === 0) {
-          setCorrLength(spatialCorrLength(combinedRef.current, S));
+          const xi = spatialCorrLength(combinedRef.current, S);
+          corrLengthRef.current = xi;
+          setCorrLength(xi);
+        }
+
+        // ── Quadrant means → history for TE + d_eff (every tick) ─────────────────────
+        {
+          const qm = quadrantMeans(combinedRef.current, S);
+          quadHistRef.current.push(qm);
+          if (quadHistRef.current.length > TRENT_BUF) quadHistRef.current.shift();
+        }
+
+        // ── Lyapunov spectrum λ₂, λ₃ (Benettin GSO, runs every tick) ────────────────
+        if (popRef.current.length > 0 && lyapShadowRef.current !== null) {
+          const bestSub = popRef.current[bestIdx];
+          const refField = bestSub.obs[0];
+          const psi2Mean = new Float32Array(N);
+          for (let i = 0; i < N; i++) psi2Mean[i] = bestSub.obs2.reduce((s, o) => s + o[i], 0) / NUM_OBS;
+          if (lyapS2Ref.current === null) {
+            lyapS2Ref.current = new Float32Array(N);
+            lyapS3Ref.current = new Float32Array(N);
+            for (let i = 0; i < N; i++) {
+              lyapS2Ref.current[i] = refField[i] + LYAP_EPSILON * (Math.random() * 2 - 1);
+              lyapS3Ref.current[i] = refField[i] + LYAP_EPSILON * (Math.random() * 2 - 1);
+            }
+            lyapSum2Ref.current = 0; lyapSum3Ref.current = 0; lyapCnt2Ref.current = 0;
+          }
+          if (lyapS2Ref.current !== null && lyapS3Ref.current !== null) {
+            const ns2 = shadowStepField(lyapS2Ref.current, psi2Mean, bestSub);
+            const ns3 = shadowStepField(lyapS3Ref.current, psi2Mean, bestSub);
+            const d1 = new Float32Array(N), d2 = new Float32Array(N), d3 = new Float32Array(N);
+            let n1sq = 0, n2sq = 0;
+            for (let i = 0; i < N; i++) {
+              d1[i] = lyapShadowRef.current![i] - refField[i];
+              d2[i] = ns2[i] - refField[i];
+              d3[i] = ns3[i] - refField[i];
+              n1sq += d1[i] * d1[i]; n2sq += d2[i] * d2[i];
+            }
+            // GSO: remove d1 component from d2
+            if (n1sq > 1e-20) {
+              let p12 = 0; for (let i = 0; i < N; i++) p12 += d1[i] * d2[i];
+              const r12 = p12 / n1sq; n2sq = 0;
+              for (let i = 0; i < N; i++) { d2[i] -= r12 * d1[i]; n2sq += d2[i] * d2[i]; }
+            }
+            // GSO: remove d1 and d2 components from d3
+            if (n1sq > 1e-20) { let p = 0; for (let i = 0; i < N; i++) p += d1[i] * d3[i]; const r = p/n1sq; for (let i = 0; i < N; i++) d3[i] -= r * d1[i]; }
+            if (n2sq > 1e-20) { let p = 0; for (let i = 0; i < N; i++) p += d2[i] * d3[i]; const r = p/n2sq; for (let i = 0; i < N; i++) d3[i] -= r * d2[i]; }
+            let n3sq = 0; for (let i = 0; i < N; i++) n3sq += d3[i] * d3[i];
+            const m2 = Math.sqrt(n2sq / N), m3 = Math.sqrt(n3sq / N);
+            if (m2 > 1e-12 && isFinite(m2)) {
+              lyapSum2Ref.current += Math.log(m2 / LYAP_EPSILON);
+              lyapCnt2Ref.current++;
+              const sc2 = LYAP_EPSILON / m2;
+              const ns2r = new Float32Array(N);
+              for (let i = 0; i < N; i++) ns2r[i] = refField[i] + d2[i] * sc2;
+              lyapS2Ref.current = ns2r;
+            } else { lyapS2Ref.current = null; }
+            if (m3 > 1e-12 && isFinite(m3)) {
+              lyapSum3Ref.current += Math.log(m3 / LYAP_EPSILON);
+              const sc3 = LYAP_EPSILON / m3;
+              const ns3r = new Float32Array(N);
+              for (let i = 0; i < N; i++) ns3r[i] = refField[i] + d3[i] * sc3;
+              lyapS3Ref.current = ns3r;
+            } else { lyapS3Ref.current = null; }
+          }
+        }
+
+        // ── Transfer entropy, d_eff, KS entropy, criticality (every 40 ticks) ─────────
+        if (tickRef.current % 40 === 0 && quadHistRef.current.length >= 6) {
+          const te = computeTransferEntropy(quadHistRef.current, TRENT_BINS);
+          setTransfEnt({ src: te.maxSrc, dst: te.maxDst, bits: te.maxBits, asymm: te.asymm });
+          setDEff(effectiveDim(quadHistRef.current));
+          const l1 = lyapCountRef.current  > 0 ? lyapSumRef.current  / lyapCountRef.current  : 0;
+          const l2 = lyapCnt2Ref.current   > 0 ? lyapSum2Ref.current / lyapCnt2Ref.current   : 0;
+          const l3 = lyapCnt2Ref.current   > 0 ? lyapSum3Ref.current / lyapCnt2Ref.current   : 0;
+          setKsEntropy(Math.max(0, l1) + Math.max(0, l2) + Math.max(0, l3));
+          const chiArr = chiHistRef.current;
+          const chiMean = chiArr.length > 0 ? chiArr.reduce((s, v) => s + v, 0) / chiArr.length : 0;
+          setCritIdx(criticalityIndex(
+            lyapCountRef.current > 0 ? l1 : null,
+            permEntRef.current,
+            corrLengthRef.current,
+            chiMean
+          ));
         }
 
         // ── Extinction guard: if best field is collapsing toward zero, inject energy ──
@@ -2184,6 +2393,12 @@ export default function UniverseSimulation() {
           phaseTransCountRef.current = 0; // reset phase transition counter
           lyapPeakRef.current = 0;        // reset peak Lyapunov tracker
           fieldMeanHistRef.current = [];  // reset H_p field-mean buffer
+          quadHistRef.current  = [];      // reset quadrant history (TE + d_eff)
+          lyapS2Ref.current    = null;    // reset Lyapunov spectrum vectors
+          lyapS3Ref.current    = null;
+          lyapSum2Ref.current  = 0;
+          lyapSum3Ref.current  = 0;
+          lyapCnt2Ref.current  = 0;
           // Re-seed population: top survivor stays, others are fresh + one legacy injection
           const topSub = popRef.current[0];
           const newPop2: SubLat[] = [topSub];
@@ -2653,6 +2868,87 @@ export default function UniverseSimulation() {
                 {isLong ? '⟷ LONG-RANGE' : isShort ? '· LOCAL' : '↔ MID-RANGE'}
               </span>
               <span className="text-[9px] text-gray-700 font-mono ml-auto">Pearson C(r)/C(0)</span>
+            </div>
+          );
+        })()}
+
+        {/* Criticality Index — composite λ₁·H_p·ξ·χ score */}
+        {critIdx !== null && (() => {
+          const pct  = Math.round(critIdx * 100);
+          const isCrit = critIdx > 0.65, isOrd = critIdx < 0.35;
+          return (
+            <div className={`mt-2 flex items-center gap-3 px-3 py-2 rounded-lg border ${isCrit ? 'border-fuchsia-900/60 bg-fuchsia-950/20' : isOrd ? 'border-gray-800 bg-gray-900/60' : 'border-amber-900/60 bg-amber-950/20'}`}>
+              <span className="text-[10px] text-gray-500 font-semibold uppercase tracking-wider shrink-0">C_crit</span>
+              <span className={`text-base font-mono font-bold tabular-nums ${isCrit ? 'text-fuchsia-300' : isOrd ? 'text-gray-400' : 'text-amber-300'}`}>
+                {pct}%
+              </span>
+              <div className="flex-1 h-1.5 bg-gray-800 rounded-full overflow-hidden min-w-[48px]">
+                <div className={`h-full rounded-full transition-all duration-700 ${isCrit ? 'bg-fuchsia-500' : isOrd ? 'bg-gray-600' : 'bg-amber-500'}`} style={{width:`${pct}%`}} />
+              </div>
+              <span className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${isCrit ? 'bg-fuchsia-900/40 text-fuchsia-200' : isOrd ? 'bg-gray-800 text-gray-500' : 'bg-amber-900/40 text-amber-200'}`}>
+                {isCrit ? '★ CRITICAL' : isOrd ? '○ ORDERED' : '◈ NEAR-CRITICAL'}
+              </span>
+              <span className="text-[9px] text-gray-700 font-mono ml-auto">λ·H_p·ξ·χ</span>
+            </div>
+          );
+        })()}
+
+        {/* Transfer Entropy T(A→B) — directed information flow */}
+        {transfEnt !== null && transfEnt.bits > 1e-4 && (() => {
+          const src = QUAD_LABELS[transfEnt.src], dst = QUAD_LABELS[transfEnt.dst];
+          const isDirected = transfEnt.asymm > 0.005;
+          return (
+            <div className="mt-2 flex items-center gap-3 px-3 py-2 bg-gray-900/60 border border-gray-800 rounded-lg">
+              <span className="text-[10px] text-gray-500 font-semibold uppercase tracking-wider shrink-0">T Entropy</span>
+              <span className="text-[11px] font-mono text-sky-300 font-bold shrink-0">{src}→{dst}</span>
+              <span className="text-base font-mono font-bold tabular-nums text-sky-300">
+                {transfEnt.bits.toFixed(3)}
+              </span>
+              <span className="text-[10px] text-gray-600 font-mono">bits/tick</span>
+              <span className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${isDirected ? 'bg-sky-900/40 text-sky-200' : 'bg-gray-800 text-gray-400'}`}>
+                {isDirected ? '⟶ DIRECTED' : '↔ ISOTROPIC'}
+              </span>
+              <span className="text-[9px] text-gray-700 font-mono ml-auto">Schreiber 2000</span>
+            </div>
+          );
+        })()}
+
+        {/* Effective Dimensionality d_eff */}
+        {dEff !== null && (() => {
+          const d = dEff, isRich = d > 2.5, isPoor = d < 1.5;
+          return (
+            <div className="mt-2 flex items-center gap-3 px-3 py-2 bg-gray-900/60 border border-gray-800 rounded-lg">
+              <span className="text-[10px] text-gray-500 font-semibold uppercase tracking-wider shrink-0">d_eff Modes</span>
+              <span className={`text-base font-mono font-bold tabular-nums ${isRich ? 'text-violet-300' : isPoor ? 'text-gray-400' : 'text-indigo-300'}`}>
+                {d.toFixed(2)}
+              </span>
+              <div className="flex gap-0.5">
+                {[1, 2, 3, 4].map(i => (
+                  <div key={i} className={`w-3 h-3 rounded-sm ${d >= i - 0.3 ? (isRich ? 'bg-violet-500' : 'bg-indigo-500') : 'bg-gray-800'}`} />
+                ))}
+              </div>
+              <span className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${isRich ? 'bg-violet-900/40 text-violet-200' : isPoor ? 'bg-gray-800 text-gray-400' : 'bg-indigo-900/40 text-indigo-200'}`}>
+                {isRich ? '≡ MULTI-MODE' : isPoor ? '| SINGLE-MODE' : '∥ DUAL-MODE'}
+              </span>
+              <span className="text-[9px] text-gray-700 font-mono ml-auto">Tr(C)²/Tr(C²)</span>
+            </div>
+          );
+        })()}
+
+        {/* KS Entropy h_KS — Pesin identity: sum of positive Lyapunov exponents */}
+        {ksEntropy !== null && lyapunov !== null && (() => {
+          const ks = ksEntropy, isHigh = ks > 0.1, isZero = ks < 0.002;
+          return (
+            <div className="mt-2 flex items-center gap-3 px-3 py-2 bg-gray-900/60 border border-gray-800 rounded-lg">
+              <span className="text-[10px] text-gray-500 font-semibold uppercase tracking-wider shrink-0">h_KS Entropy</span>
+              <span className={`text-base font-mono font-bold tabular-nums ${isHigh ? 'text-orange-300' : isZero ? 'text-gray-500' : 'text-yellow-300'}`}>
+                {ks.toFixed(4)}
+              </span>
+              <span className="text-[10px] text-gray-600 font-mono">nats/tick</span>
+              <span className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${isHigh ? 'bg-orange-900/40 text-orange-200' : isZero ? 'bg-gray-800 text-gray-500' : 'bg-yellow-900/40 text-yellow-200'}`}>
+                {isHigh ? '↑ HIGH PROD' : isZero ? '○ ZERO' : '~ MODERATE'}
+              </span>
+              <span className="text-[9px] text-gray-700 font-mono ml-auto">Σ max(λᵢ,0)</span>
             </div>
           );
         })()}
