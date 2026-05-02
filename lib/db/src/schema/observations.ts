@@ -15,6 +15,7 @@ export const observationsTable = pgTable("observations", {
   agentCount:  integer("agent_count").notNull().default(0),
   laws:        integer("laws").notNull().default(0),
   observation: text("observation").notNull(),
+  prediction:  text("prediction"),
   createdAt:   timestamp("created_at").notNull().defaultNow(),
 });
 

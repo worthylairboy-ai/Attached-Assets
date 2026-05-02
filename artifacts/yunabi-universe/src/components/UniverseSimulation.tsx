@@ -115,6 +115,21 @@ function mutNode(n: PN, rate = 0.2): PN {
   return n;
 }
 
+// Subtree crossover: randomly blend node trees from two parents
+function crossoverNode(a: PN, b: PN): PN {
+  if (Math.random() < 0.35) return b;
+  const aIsLeaf = a.t !== "op" && a.t !== "cond";
+  const bIsLeaf = b.t !== "op" && b.t !== "cond";
+  if (aIsLeaf || bIsLeaf) return Math.random() < 0.5 ? a : b;
+  if (a.t === "op" && b.t === "op") {
+    return { t: "op", op: Math.random() < 0.5 ? a.op : b.op, l: crossoverNode(a.l!, b.l!), r: crossoverNode(a.r!, b.r!) };
+  }
+  if (a.t === "cond" && b.t === "cond") {
+    return { t: "cond", cond: crossoverNode(a.cond!, b.cond!), tr: crossoverNode(a.tr!, b.tr!), fl: crossoverNode(a.fl!, b.fl!) };
+  }
+  return Math.random() < 0.5 ? a : b;
+}
+
 function descNode(n: PN, d = 0): string {
   if (d > 2) return "…";
   if (n.t === "const") return n.val!.toFixed(2);
@@ -652,6 +667,24 @@ function mutateSub(sub: SubLat): SubLat {
   return n;
 }
 
+// GP crossover: splice genes from two parents to produce a novel offspring
+function crossoverSub(a: SubLat, b: SubLat): SubLat {
+  const n = mkSubLat();
+  n.alpha = Math.random() < 0.5 ? a.alpha : b.alpha;
+  n.beta  = Math.random() < 0.5 ? a.beta  : b.beta;
+  n.gamma = Math.random() < 0.5 ? a.gamma : b.gamma;
+  n.theta = Math.random() < 0.5 ? a.theta : b.theta;
+  const lenR = Math.max(a.rules.length, b.rules.length);
+  n.rules   = Array.from({ length: lenR }, (_, i) => crossoverNode(a.rules[i] ?? mkNode(), b.rules[i] ?? mkNode()));
+  n.weights = Array.from({ length: lenR }, (_, i) => Math.random() < 0.5 ? (a.weights[i] ?? 0.5) : (b.weights[i] ?? 0.5));
+  const lenR2 = Math.max(a.rules2.length, b.rules2.length);
+  n.rules2   = Array.from({ length: lenR2 }, (_, i) => crossoverNode(a.rules2[i] ?? mkNode(), b.rules2[i] ?? mkNode()));
+  n.weights2 = Array.from({ length: lenR2 }, (_, i) => Math.random() < 0.5 ? (a.weights2[i] ?? 0.5) : (b.weights2[i] ?? 0.5));
+  n.nnWeights  = mutNN(Math.random() < 0.5 ? a.nnWeights  : b.nnWeights);
+  n.nnWeights2 = mutNN(Math.random() < 0.5 ? a.nnWeights2 : b.nnWeights2);
+  return n;
+}
+
 // ===================== LEGACY RULE LIBRARY =====================
 interface LegacyRule {
   rule: PN; companions: PN[]; weights: number[];
@@ -703,6 +736,8 @@ interface DiscoveredLaw {
   sig: InvariantSig;
   label: string;
   matchCount: number;
+  confidence: number;          // statistical confidence 0–1
+  sigSamples: InvariantSig[];  // all matching signatures for variance tracking
   firstUniverse: number;
   lastUniverse: number;
   confirmedRules: string[]; // descNode of rules that produce this invariant
@@ -729,6 +764,15 @@ function mergeLegacy(existing: LegacyRule[], incoming: LegacyRule[]): LegacyRule
   return deduped.slice(0, MAX_LEGACY);
 }
 
+// Statistical confidence: match count × cluster tightness (fraction within threshold)
+function lawConfidence(samples: InvariantSig[], centroid: InvariantSig, matchCount: number): number {
+  if (matchCount < 1 || samples.length === 0) return 0;
+  const meanDist = samples.reduce((s, x) => s + sigDistance(x, centroid), 0) / samples.length;
+  const tightness = Math.max(0, 1 - meanDist / SIG_THRESHOLD);
+  const matchFactor = 1 - Math.exp(-0.7 * matchCount);
+  return Math.min(0.999, matchFactor * (0.35 + 0.65 * tightness));
+}
+
 function detectAndUpdateLaws(laws: DiscoveredLaw[], incoming: LegacyRule, library: LegacyRule[], universeNum: number): [DiscoveredLaw[], boolean] {
   if (!incoming.sig || library.length === 0) return [laws, false];
   let matched = false;
@@ -743,13 +787,19 @@ function detectAndUpdateLaws(laws: DiscoveredLaw[], incoming: LegacyRule, librar
       if (existingLaw) {
         existingLaw.matchCount++;
         existingLaw.lastUniverse = universeNum;
+        if (!existingLaw.sigSamples) existingLaw.sigSamples = [];
+        existingLaw.sigSamples.push(incoming.sig);
+        existingLaw.confidence = lawConfidence(existingLaw.sigSamples, existingLaw.sig, existingLaw.matchCount);
         const k = descNode(incoming.rule);
         if (!existingLaw.confirmedRules.includes(k)) existingLaw.confirmedRules.push(k);
       } else if (updated.length < MAX_LAWS) {
+        const initSamples: InvariantSig[] = [prev.sig, incoming.sig];
         updated.push({
           sig: incoming.sig,
           label: sigLabel(incoming.sig),
           matchCount: 1,
+          confidence: lawConfidence(initSamples, incoming.sig, 1),
+          sigSamples: initSamples,
           firstUniverse: Math.min(prev.universe, universeNum),
           lastUniverse: universeNum,
           confirmedRules: [descNode(prev.rule), descNode(incoming.rule)].filter((v, i, a) => a.indexOf(v) === i),
@@ -1307,6 +1357,9 @@ export default function UniverseSimulation() {
 
   const [running, setRunning] = useState(true);
   const [observerText, setObserverText] = useState<string>("");
+  const [observerPrediction, setObserverPrediction] = useState<string>("");
+  const lastLLMPredictionRef = useRef<string>("");
+  const lastPredTickRef = useRef<number>(0);
   const [observerLoading, setObserverLoading] = useState(false);
   const [predStats, setPredStats] = useState<{
     loss: number; samples: number; prediction: number[]; current: number[];
@@ -1640,6 +1693,9 @@ export default function UniverseSimulation() {
             stableCells:  patternsRef.current ? aliveStableCount(patternsRef.current) : 0,
             weatherActive: weatherRef.current ? weatherStats(weatherRef.current).activeCount : 0,
             barrierCross:  barrierRef.current ? Math.round(barrierRef.current.cross * 1000) / 1000 : 0,
+            // LLM hypothesis-testing: carry forward the previous prediction for scoring
+            prevPrediction: lastLLMPredictionRef.current || undefined,
+            prevPredTick:   lastPredTickRef.current || undefined,
           };
           fetch("/api/observe", {
             method: "POST",
@@ -1647,8 +1703,13 @@ export default function UniverseSimulation() {
             body: JSON.stringify(snapshot),
           })
             .then(r => r.json())
-            .then((d: { observation?: string }) => {
+            .then((d: { observation?: string; prediction?: string | null }) => {
               if (d.observation) setObserverText(d.observation);
+              if (d.prediction) {
+                lastLLMPredictionRef.current = d.prediction;
+                lastPredTickRef.current = tickRef.current;
+                setObserverPrediction(d.prediction);
+              }
             })
             .catch(() => {})
             .finally(() => {
@@ -1702,7 +1763,13 @@ export default function UniverseSimulation() {
             const key = descNode(sub.rules[0]);
             seenFormulasRef.current.set(key, (seenFormulasRef.current.get(key) ?? 0) + 1);
           }
-          const newPop = [...survivors, ...survivors.map(mutateSub)];
+          const [eliteA, eliteB] = survivors;
+          const newPop = [
+            eliteA,                                                 // elite A survives unchanged
+            eliteB,                                                 // elite B survives unchanged
+            crossoverSub(eliteA, eliteB),                          // crossover offspring (novel gene splice)
+            mutateSub(Math.random() < 0.5 ? eliteA : eliteB),     // roulette-selected mutant
+          ];
           popRef.current = newPop; fitnessScoresRef.current = new Array(newPop.length).fill(0); genRef.current++;
         }
 
@@ -2284,7 +2351,15 @@ export default function UniverseSimulation() {
             )}
           </div>
           {observerText ? (
-            <p className="text-xs text-gray-300 leading-relaxed italic">"{observerText}"</p>
+            <>
+              <p className="text-xs text-gray-300 leading-relaxed italic">"{observerText}"</p>
+              {observerPrediction && (
+                <div className="mt-2 p-2 bg-cyan-950/40 border border-cyan-800/40 rounded-lg">
+                  <p className="text-[9px] text-cyan-500 uppercase tracking-wider font-semibold mb-0.5">⟩ LLM Prediction (next ~80 ticks)</p>
+                  <p className="text-[11px] font-mono text-cyan-200">{observerPrediction}</p>
+                </div>
+              )}
+            </>
           ) : (
             <p className="text-[10px] text-gray-600">
               {observerLoading ? "Consulting AI observer…" : "Waiting for first observation (every 80 ticks)…"}
@@ -2549,7 +2624,7 @@ export default function UniverseSimulation() {
               <div key={i} className="bg-gray-800 rounded-lg px-3 py-2.5 border border-emerald-900/40 mb-2">
                 <div className="flex items-center justify-between mb-1.5">
                   <span className="text-sm font-semibold text-emerald-300">⚖ {law.label}</span>
-                  <span className="text-[10px] text-gray-500">×{law.matchCount} matches · U{law.firstUniverse}→U{law.lastUniverse}</span>
+                  <span className="text-[10px] text-gray-500">×{law.matchCount} matches · <span className="text-emerald-500">{Math.round((law.confidence ?? 0) * 100)}% conf</span> · U{law.firstUniverse}→U{law.lastUniverse}</span>
                 </div>
                 <div className="space-y-0.5 mb-2">
                   <SigBar label="Stability"    value={law.sig.stability}    color="bg-cyan-500" />
@@ -2573,7 +2648,7 @@ export default function UniverseSimulation() {
                 {lawsSnapshot.filter(l => l.matchCount < LAW_MATCHES).map((law, i) => (
                   <div key={i} className="flex items-center justify-between py-1 text-[10px]">
                     <span className="text-gray-500">{law.label}</span>
-                    <span className="text-gray-600">{law.matchCount}/{LAW_MATCHES} matches</span>
+                    <span className="text-gray-600">{law.matchCount}/{LAW_MATCHES} · {Math.round((law.confidence ?? 0) * 100)}% conf</span>
                   </div>
                 ))}
               </div>
