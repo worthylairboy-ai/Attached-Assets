@@ -680,6 +680,7 @@ interface SavedSession {
   latticeSize?: number;
   universeRef: number;
   tickRef: number;
+  lastObserveTick?: number;
   genRef: number;
   running: boolean;
   rotY: number;
@@ -1346,6 +1347,7 @@ export default function UniverseSimulation() {
     if (savedSession) {
       universeRef.current = savedSession.universeRef;
       tickRef.current = savedSession.tickRef;
+      lastObserveTickRef.current = savedSession.lastObserveTick ?? savedSession.tickRef;
       genRef.current = savedSession.genRef;
       rotYRef.current = savedSession.rotY;
       pitchRef.current = savedSession.pitch;
@@ -1842,6 +1844,7 @@ export default function UniverseSimulation() {
             latticeSize: S,
             universeRef: universeRef.current,
             tickRef: tickRef.current,
+            lastObserveTick: lastObserveTickRef.current,
             genRef: genRef.current,
             running: runningRef.current,
             rotY: rotYRef.current,

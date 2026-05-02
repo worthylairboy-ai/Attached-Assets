@@ -2,6 +2,7 @@ import { Router } from "express";
 import { openai } from "@workspace/integrations-openai-ai-server";
 import { db } from "@workspace/db";
 import { observationsTable } from "@workspace/db/schema";
+import { eq, and } from "drizzle-orm";
 
 const router = Router();
 
@@ -39,6 +40,17 @@ router.post("/observe", async (req, res) => {
   ].filter(s => s.length > 0).join(" ");
 
   try {
+    // Dedup: if this exact (universe, tick) was already observed, return the cached text
+    const existing = await db.select({ observation: observationsTable.observation })
+      .from(observationsTable)
+      .where(and(eq(observationsTable.universe, universe), eq(observationsTable.tick, tick)))
+      .limit(1);
+    if (existing.length > 0) {
+      req.log?.info({ tick, universe }, "Skipping duplicate observe — returning cached");
+      res.json({ observation: existing[0].observation, cached: true });
+      return;
+    }
+
     const completion = await openai.chat.completions.create({
       model: "gpt-5-nano",
       messages: [
