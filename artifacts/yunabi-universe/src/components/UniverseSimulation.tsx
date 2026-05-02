@@ -324,6 +324,78 @@ function metricsToVec(
   ];
 }
 
+// ===================== LEVEL-2 BENCHMARK — known-answer symbolic regression =====================
+// Tests whether cross-epoch law memory helps the GP find known equations faster.
+// Two parallel streams compete: Memory ON (law library seeds each epoch) vs Memory OFF (pure random init).
+const BENCH_POP    = 8;   // GP candidates per benchmark epoch
+const BENCH_EPOCHS = 30;  // max epochs per run
+const BENCH_TRAJ   = 80;  // trajectory length (steps to fit)
+
+type BenchTargetKey = "logistic" | "dampedSin" | "cubic";
+
+const BENCH_TARGETS: Record<BenchTargetKey, { name: string; equation: string; generate(): number[] }> = {
+  logistic: {
+    name: "Logistic map",
+    equation: "xₙ₊₁ = 3.7·xₙ·(1−xₙ)",
+    generate() {
+      const t = [0.3];
+      for (let i = 1; i < BENCH_TRAJ; i++) t.push(3.7 * t[i-1] * (1 - t[i-1]));
+      return t;
+    },
+  },
+  dampedSin: {
+    name: "Damped sine",
+    equation: "xₙ₊₁ = 0.9·sin(xₙ + 0.2)",
+    generate() {
+      const t = [1.0];
+      for (let i = 1; i < BENCH_TRAJ; i++) t.push(0.9 * Math.sin(t[i-1] + 0.2));
+      return t;
+    },
+  },
+  cubic: {
+    name: "Cubic attractor",
+    equation: "xₙ₊₁ = 1.25·xₙ·(1−xₙ²)",
+    generate() {
+      const t = [0.5];
+      for (let i = 1; i < BENCH_TRAJ; i++)
+        t.push(Math.max(-1, Math.min(1, 1.25 * t[i-1] * (1 - t[i-1] ** 2))));
+      return t;
+    },
+  },
+};
+
+/** Prediction accuracy on a 1-D trajectory: 1 − RMSE/1.5, clamped to [0,1] */
+function benchFitness(formula: PN, traj: number[]): number {
+  let mse = 0;
+  for (let t = 0; t < traj.length - 1; t++) {
+    let pred = evalNode(formula, traj[t], 0, 0, 0, 0);
+    if (!isFinite(pred) || isNaN(pred)) pred = 0;
+    pred = Math.max(-5, Math.min(5, pred));
+    mse += (pred - traj[t + 1]) ** 2;
+  }
+  return Math.max(0, 1 - Math.sqrt(mse / (traj.length - 1)) / 1.5);
+}
+
+/** Run one GP epoch on the trajectory; optionally seed one slot from the law library. */
+function runBenchEpoch(
+  pop: PN[], traj: number[], library: PN[]
+): { newPop: PN[]; bestFit: number; bestNode: PN } {
+  const scored = pop.map(f => ({ f, fit: benchFitness(f, traj) }));
+  scored.sort((a, b) => b.fit - a.fit);
+  const e1 = scored[0].f, e2 = scored[1]?.f ?? mkNode();
+  const newPop: PN[] = [
+    e1, e2,
+    crossoverNode(e1, e2),
+    mutNode(e1, 0.25), mutNode(e2, 0.25),
+    mutNode(Math.random() < 0.5 ? e1 : e2, 0.35),
+    library.length > 0
+      ? mutNode(library[Math.floor(Math.random() * library.length)], 0.15)
+      : mkNode(),
+    mkNode(),
+  ];
+  return { newPop: newPop.slice(0, BENCH_POP), bestFit: scored[0].fit, bestNode: scored[0].f };
+}
+
 // ===================== PRESETS =====================
 interface Preset { label: string; desc: string; node: PN; }
 const PRESETS: Preset[] = [
@@ -1422,6 +1494,24 @@ export default function UniverseSimulation() {
   const [injectFlash, setInjectFlash] = useState(false);
   const [showChronicle, setShowChronicle] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
+  const [showBenchmark, setShowBenchmark] = useState(false);
+  // Benchmark state
+  const [benchTarget, setBenchTarget]           = useState<BenchTargetKey>("logistic");
+  const [benchRunning, setBenchRunning]         = useState(false);
+  const [benchEpoch, setBenchEpoch]             = useState(0);
+  const [benchCurveMemOn, setBenchCurveMemOn]   = useState<number[]>([]);
+  const [benchCurveMemOff, setBenchCurveMemOff] = useState<number[]>([]);
+  const [benchFmlMemOn, setBenchFmlMemOn]       = useState("—");
+  const [benchFmlMemOff, setBenchFmlMemOff]     = useState("—");
+  const [benchDoneMemOn, setBenchDoneMemOn]     = useState<number | null>(null);
+  const [benchDoneMemOff, setBenchDoneMemOff]   = useState<number | null>(null);
+  // Benchmark GP refs (mutated inside interval, no re-render needed per tick)
+  const benchPopOnRef    = useRef<PN[]>([]);
+  const benchPopOffRef   = useRef<PN[]>([]);
+  const benchLibraryRef  = useRef<PN[]>([]);
+  const benchEpochRef    = useRef(0);
+  const benchIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const benchDoneRef     = useRef({ memOn: false, memOff: false });
   const [chronicleSnapshot, setChronicleSnapshot] = useState<UniverseRecord[]>([]);
   const [sessionLoaded, setSessionLoaded] = useState(false);
   const [librarySnapshot, setLibrarySnapshot] = useState<LegacyRule[]>([]);
@@ -2213,6 +2303,66 @@ export default function UniverseSimulation() {
     setSpeed(next);
   }, []);
 
+  /** Level-2 benchmark: runs two GP streams (memory ON vs OFF) on a known trajectory. */
+  const startBenchmark = useCallback(() => {
+    if (benchIntervalRef.current) clearInterval(benchIntervalRef.current);
+    // Initialise both populations with fresh random formulas
+    benchPopOnRef.current  = Array.from({ length: BENCH_POP }, mkNode);
+    benchPopOffRef.current = Array.from({ length: BENCH_POP }, mkNode);
+    benchLibraryRef.current = [];
+    benchEpochRef.current  = 0;
+    benchDoneRef.current   = { memOn: false, memOff: false };
+    setBenchEpoch(0);
+    setBenchCurveMemOn([]);
+    setBenchCurveMemOff([]);
+    setBenchFmlMemOn("—");
+    setBenchFmlMemOff("—");
+    setBenchDoneMemOn(null);
+    setBenchDoneMemOff(null);
+    setBenchRunning(true);
+    const traj = BENCH_TARGETS[benchTarget].generate();
+    benchIntervalRef.current = setInterval(() => {
+      const ep = benchEpochRef.current;
+      if (ep >= BENCH_EPOCHS) {
+        clearInterval(benchIntervalRef.current!);
+        setBenchRunning(false);
+        return;
+      }
+      // Memory ON — library seeds one slot each epoch
+      const resOn  = runBenchEpoch(benchPopOnRef.current,  traj, benchLibraryRef.current);
+      // Memory OFF — no library, pure fresh mutation every epoch
+      const resOff = runBenchEpoch(benchPopOffRef.current, traj, []);
+      benchPopOnRef.current  = resOn.newPop;
+      benchPopOffRef.current = resOff.newPop;
+      if (resOn.bestFit > 0.70) {
+        benchLibraryRef.current.push(resOn.bestNode);
+        if (benchLibraryRef.current.length > 6) benchLibraryRef.current.shift();
+      }
+      benchEpochRef.current = ep + 1;
+      setBenchEpoch(ep + 1);
+      setBenchCurveMemOn(c => {
+        if (!benchDoneRef.current.memOn && resOn.bestFit >= 0.90) {
+          benchDoneRef.current.memOn = true;
+          setBenchDoneMemOn(ep + 1);
+        }
+        return [...c, resOn.bestFit];
+      });
+      setBenchCurveMemOff(c => {
+        if (!benchDoneRef.current.memOff && resOff.bestFit >= 0.90) {
+          benchDoneRef.current.memOff = true;
+          setBenchDoneMemOff(ep + 1);
+        }
+        return [...c, resOff.bestFit];
+      });
+      setBenchFmlMemOn(descNode(resOn.bestNode));
+      setBenchFmlMemOff(descNode(resOff.bestNode));
+      if (ep + 1 >= BENCH_EPOCHS) {
+        clearInterval(benchIntervalRef.current!);
+        setBenchRunning(false);
+      }
+    }, 90); // 90 ms/epoch → ~2.7 s total
+  }, [benchTarget]);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -2741,8 +2891,11 @@ export default function UniverseSimulation() {
           <button onClick={() => { setShowChronicle(c => !c); setShowPresets(false); setShowLibrary(false); setShowLaws(false); setShowAbout(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showChronicle ? "bg-amber-900 border-amber-600 text-amber-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
             📜 Chronicle {chronicleSnapshot.length > 0 ? `(${chronicleSnapshot.length})` : ""}
           </button>
-          <button onClick={() => { setShowAbout(a => !a); setShowPresets(false); setShowLibrary(false); setShowLaws(false); setShowChronicle(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showAbout ? "bg-gray-700 border-gray-500 text-gray-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
+          <button onClick={() => { setShowAbout(a => !a); setShowPresets(false); setShowLibrary(false); setShowLaws(false); setShowChronicle(false); setShowBenchmark(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showAbout ? "bg-gray-700 border-gray-500 text-gray-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
             ? How it works
+          </button>
+          <button onClick={() => { setShowBenchmark(b => !b); setShowAbout(false); setShowPresets(false); setShowLibrary(false); setShowLaws(false); setShowChronicle(false); }} className={`px-4 py-2 rounded text-sm font-medium border transition-all ${showBenchmark ? "bg-teal-900 border-teal-600 text-teal-100" : "bg-gray-800 hover:bg-gray-700 border-gray-600"}`}>
+            🔬 Benchmark
           </button>
         </div>
 
@@ -2883,6 +3036,121 @@ export default function UniverseSimulation() {
                   </div>
                 ))}
               </div>
+            )}
+          </div>
+        )}
+
+        {/* ── Level-2 Benchmark panel ────────────────────────────────────────── */}
+        {showBenchmark && (
+          <div className="mt-3 bg-gray-900 border border-teal-900/50 rounded-xl p-4">
+            <p className="text-xs text-teal-300 font-semibold mb-1">🔬 Known-Answer Benchmark</p>
+            <p className="text-[10px] text-gray-500 mb-3">
+              Two parallel GP streams try to rediscover a known equation from its trajectory.
+              <strong className="text-teal-400"> Memory ON</strong> seeds each epoch from the best formulas found so far.
+              <strong className="text-gray-400"> Memory OFF</strong> starts fully random every epoch.
+              First to 90% prediction accuracy wins.
+            </p>
+
+            {/* Target selector + run button */}
+            <div className="flex flex-wrap items-center gap-2 mb-4">
+              {(["logistic", "dampedSin", "cubic"] as BenchTargetKey[]).map(k => (
+                <button
+                  key={k}
+                  disabled={benchRunning}
+                  onClick={() => setBenchTarget(k)}
+                  className={`px-3 py-1.5 rounded-lg text-[10px] font-semibold border transition-all disabled:opacity-40 ${benchTarget === k ? "bg-teal-900 border-teal-600 text-teal-100" : "bg-gray-800 hover:bg-gray-700 border-gray-700 text-gray-400"}`}
+                >
+                  {BENCH_TARGETS[k].name}
+                </button>
+              ))}
+              <button
+                onClick={startBenchmark}
+                disabled={benchRunning}
+                className="ml-auto px-4 py-1.5 rounded-lg text-xs font-semibold bg-teal-700 hover:bg-teal-600 disabled:opacity-50 text-white border border-teal-500 transition-all"
+              >
+                {benchRunning ? `Running… epoch ${benchEpoch}/${BENCH_EPOCHS}` : benchEpoch > 0 ? "Run again" : "▶ Run"}
+              </button>
+            </div>
+
+            {/* Target equation display */}
+            <div className="mb-3 px-3 py-2 bg-gray-950 rounded-lg border border-gray-800">
+              <span className="text-[10px] text-gray-500 mr-2">Target:</span>
+              <span className="text-xs font-mono text-amber-300">{BENCH_TARGETS[benchTarget].equation}</span>
+            </div>
+
+            {/* Two-column comparison */}
+            {benchEpoch > 0 && (
+              <>
+                <div className="grid grid-cols-2 gap-3 mb-3">
+                  {/* Memory ON */}
+                  {([
+                    { label: "Memory ON", curve: benchCurveMemOn, formula: benchFmlMemOn, done: benchDoneMemOn, color: "teal" },
+                    { label: "Memory OFF", curve: benchCurveMemOff, formula: benchFmlMemOff, done: benchDoneMemOff, color: "gray" },
+                  ] as const).map(({ label, curve, formula, done, color }) => {
+                    const last = curve[curve.length - 1] ?? 0;
+                    const barW = Math.round(last * 100);
+                    const reached = done !== null;
+                    const barColor = color === "teal"
+                      ? (last >= 0.9 ? "bg-teal-400" : last >= 0.7 ? "bg-teal-600" : "bg-teal-900")
+                      : (last >= 0.9 ? "bg-gray-400" : last >= 0.7 ? "bg-gray-500" : "bg-gray-700");
+                    const textColor = color === "teal" ? "text-teal-300" : "text-gray-400";
+                    return (
+                      <div key={label} className={`rounded-lg border p-3 ${color === "teal" ? "border-teal-900/60 bg-teal-950/20" : "border-gray-800 bg-gray-950/30"}`}>
+                        <div className="flex items-center justify-between mb-2">
+                          <span className={`text-[10px] font-semibold ${textColor}`}>{label}</span>
+                          {reached
+                            ? <span className="text-[9px] text-emerald-400 font-mono">✓ 90% @ epoch {done}</span>
+                            : <span className={`text-[9px] font-mono ${textColor}`}>{(last * 100).toFixed(1)}%</span>
+                          }
+                        </div>
+                        {/* Sparkline convergence chart */}
+                        <svg viewBox={`0 0 ${BENCH_EPOCHS} 40`} className="w-full h-8 mb-2" preserveAspectRatio="none">
+                          <rect width={BENCH_EPOCHS} height={40} fill="transparent" />
+                          {/* 90% target line */}
+                          <line x1={0} y1={4} x2={BENCH_EPOCHS} y2={4} stroke="#6b7280" strokeWidth="0.5" strokeDasharray="2 2" />
+                          <text x={1} y={3.5} fontSize="3" fill="#6b7280">90%</text>
+                          {curve.length > 1 && (
+                            <polyline
+                              fill="none"
+                              stroke={color === "teal" ? "#2dd4bf" : "#9ca3af"}
+                              strokeWidth="1.2"
+                              points={curve.map((v, i) => `${i},${40 - v * 36}`).join(" ")}
+                            />
+                          )}
+                          {curve.length > 0 && (() => {
+                            const lx = curve.length - 1, ly = 40 - (curve[lx] ?? 0) * 36;
+                            return <circle cx={lx} cy={ly} r="1.8" fill={color === "teal" ? "#2dd4bf" : "#9ca3af"} />;
+                          })()}
+                        </svg>
+                        {/* Accuracy bar */}
+                        <div className="h-1.5 bg-gray-800 rounded-full overflow-hidden mb-2">
+                          <div className={`h-full rounded-full transition-all ${barColor}`} style={{ width: `${barW}%` }} />
+                        </div>
+                        {/* Discovered formula */}
+                        <p className="text-[9px] font-mono text-purple-300 truncate">φ = {formula}</p>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Summary verdict */}
+                {!benchRunning && (
+                  <div className={`rounded-lg px-3 py-2 border text-[10px] ${
+                    benchDoneMemOn !== null || benchDoneMemOff !== null
+                      ? "bg-emerald-950/30 border-emerald-800/50 text-emerald-300"
+                      : "bg-gray-800/50 border-gray-700 text-gray-400"
+                  }`}>
+                    {benchDoneMemOn !== null && benchDoneMemOff !== null
+                      ? `Memory ON reached 90% in ${benchDoneMemOn} epochs. Memory OFF needed ${benchDoneMemOff} epochs. Memory was ${benchDoneMemOn < benchDoneMemOff ? `${benchDoneMemOff - benchDoneMemOn} epoch${benchDoneMemOff - benchDoneMemOn > 1 ? "s" : ""} faster` : benchDoneMemOn === benchDoneMemOff ? "equally fast" : `${benchDoneMemOn - benchDoneMemOff} epoch${benchDoneMemOn - benchDoneMemOff > 1 ? "s" : ""} slower`}.`
+                      : benchDoneMemOn !== null
+                        ? `Memory ON reached 90% in ${benchDoneMemOn} epochs. Memory OFF did not reach 90% in ${BENCH_EPOCHS} epochs.`
+                        : benchDoneMemOff !== null
+                          ? `Memory OFF reached 90% in ${benchDoneMemOff} epochs. Memory ON did not reach 90% in ${BENCH_EPOCHS} epochs.`
+                          : `Neither stream reached 90% prediction accuracy in ${BENCH_EPOCHS} epochs — try running again, or switch targets.`
+                    }
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}
