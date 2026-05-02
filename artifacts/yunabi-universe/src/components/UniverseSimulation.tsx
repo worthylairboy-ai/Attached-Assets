@@ -2135,6 +2135,9 @@ export default function UniverseSimulation() {
           })()}
         </div>
 
+        {/* Training Dataset panel */}
+        <TrainingDatasetPanel />
+
         {/* Event log */}
         {(stats.events?.length ?? 0) > 0 && (
           <div className="mt-3 p-2 bg-gray-900/60 border border-gray-800 rounded-lg max-h-24 overflow-y-auto">
