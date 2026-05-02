@@ -1118,10 +1118,69 @@ function SigBar({ label, value, color }: { label: string; value: number; color: 
 }
 
 // ===================== TRAINING DATASET PANEL =====================
+function LawScatterPlot({ confirmed, candidates }: { confirmed: DiscoveredLaw[]; candidates: DiscoveredLaw[] }) {
+  const W = 320, H = 200, pad = 30;
+  const all = [...confirmed, ...candidates];
+  if (all.length === 0) return null;
+  const toX = (v: number) => pad + v * (W - pad * 2);
+  const toY = (v: number) => H - pad - v * (H - pad * 2);
+  const erColor = (er: number) => `hsl(${Math.round((0.65 - er * 0.57) * 360)},80%,60%)`;
+  return (
+    <div className="mt-3 bg-gray-950/80 border border-emerald-900/40 rounded-xl p-2">
+      <p className="text-[10px] text-gray-500 font-mono mb-1 pl-1">Law map · stability × spatial order · color = energy ratio</p>
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" style={{ height: H }}>
+        {[0, 0.25, 0.5, 0.75, 1].map(v => (
+          <g key={v}>
+            <line x1={pad} y1={toY(v)} x2={W - pad} y2={toY(v)} stroke="#1f2937" strokeWidth="1" />
+            <line x1={toX(v)} y1={pad} x2={toX(v)} y2={H - pad} stroke="#1f2937" strokeWidth="1" />
+          </g>
+        ))}
+        <text x={W / 2} y={H - 2} textAnchor="middle" fontSize="8" fill="#4b5563">stability →</text>
+        <text x={8} y={H / 2} textAnchor="middle" fontSize="8" fill="#4b5563" transform={`rotate(-90,8,${H / 2})`}>spatial order →</text>
+        {[0, 0.5, 1].map(v => (
+          <g key={v}>
+            <text x={toX(v)} y={H - pad + 10} textAnchor="middle" fontSize="7" fill="#6b7280">{v.toFixed(1)}</text>
+            <text x={pad - 4} y={toY(v) + 3} textAnchor="end" fontSize="7" fill="#6b7280">{v.toFixed(1)}</text>
+          </g>
+        ))}
+        <text x={toX(0.87)} y={toY(0.87) - 6} textAnchor="middle" fontSize="7" fill="#34d399" opacity="0.4">Crystal</text>
+        <text x={toX(0.87)} y={toY(0.18) - 6} textAnchor="middle" fontSize="7" fill="#f97316" opacity="0.4">Wave</text>
+        <text x={toX(0.13)} y={toY(0.87) - 6} textAnchor="middle" fontSize="7" fill="#818cf8" opacity="0.4">Plasma</text>
+        <text x={toX(0.13)} y={toY(0.18) - 6} textAnchor="middle" fontSize="7" fill="#f87171" opacity="0.4">Chaos</text>
+        {candidates.map((law, i) => (
+          <circle key={`c${i}`} cx={toX(law.sig.stability)} cy={toY(law.sig.spatialOrder)}
+            r={3 + law.matchCount} fill={erColor(law.sig.energyRatio)} opacity="0.35"
+            stroke="#6b7280" strokeWidth="1" />
+        ))}
+        {confirmed.map((law, i) => (
+          <g key={`l${i}`}>
+            <circle cx={toX(law.sig.stability)} cy={toY(law.sig.spatialOrder)}
+              r={5 + Math.min(law.matchCount * 1.2, 10)}
+              fill={erColor(law.sig.energyRatio)} opacity="0.9"
+              stroke="#34d399" strokeWidth="1.5" />
+            <text x={toX(law.sig.stability)} y={toY(law.sig.spatialOrder) - 7 - Math.min(law.matchCount * 1.2, 10)}
+              textAnchor="middle" fontSize="7" fill="#6ee7b7">{law.label.replace(" Law", "")}</text>
+          </g>
+        ))}
+        <defs>
+          <linearGradient id="erGrad2" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stopColor="hsl(234,80%,60%)" />
+            <stop offset="100%" stopColor="hsl(29,80%,60%)" />
+          </linearGradient>
+        </defs>
+        <rect x={W - pad - 56} y={pad - 8} width={56} height={5} rx="2" fill="url(#erGrad2)" />
+        <text x={W - pad - 56} y={pad - 10} fontSize="6" fill="#6b7280">kin. low</text>
+        <text x={W - pad} y={pad - 10} fontSize="6" fill="#6b7280" textAnchor="end">kin. high</text>
+      </svg>
+    </div>
+  );
+}
+
 function TrainingDatasetPanel() {
   const [stats, setStats] = useState<{
     total: number; universes: number; avgFitness: number;
     avgComplexity: number; maxLaws: number; maxAgents: number;
+    avgPhaseSep?: number; avgPredScore?: number; avgHomeostasis?: number; approxTokens?: number;
   } | null>(null);
   const [error, setError] = useState(false);
 
@@ -1136,21 +1195,21 @@ function TrainingDatasetPanel() {
     return () => clearInterval(id);
   }, []);
 
-  const handleExport = () => {
-    window.open("/api/observations/export", "_blank");
-  };
-
   return (
     <div className="mt-3 p-3 bg-gray-900/60 border border-fuchsia-900/50 rounded-lg">
       <div className="text-[10px] text-fuchsia-400 uppercase tracking-wider mb-2 font-semibold flex items-center justify-between">
         <span>⬡ Training Dataset · logged observations</span>
         {stats && stats.total > 0 && (
-          <button
-            onClick={handleExport}
-            className="text-[9px] px-2 py-0.5 bg-fuchsia-950/60 border border-fuchsia-700/60 hover:border-fuchsia-400 text-fuchsia-300 rounded transition-all normal-case font-normal"
-          >
-            ↓ Export JSONL
-          </button>
+          <div className="flex gap-1">
+            <button
+              onClick={() => window.open("/api/observations/export?format=jsonl", "_blank")}
+              className="text-[9px] px-2 py-0.5 bg-fuchsia-950/60 border border-fuchsia-700/60 hover:border-fuchsia-400 text-fuchsia-300 rounded transition-all normal-case font-normal"
+            >↓ JSONL</button>
+            <button
+              onClick={() => window.open("/api/observations/export?format=csv", "_blank")}
+              className="text-[9px] px-2 py-0.5 bg-violet-950/60 border border-violet-700/60 hover:border-violet-400 text-violet-300 rounded transition-all normal-case font-normal"
+            >↓ CSV</button>
+          </div>
         )}
       </div>
       {error ? (
@@ -1166,13 +1225,23 @@ function TrainingDatasetPanel() {
             <Pill label="Universes"    value={String(stats.universes)}   color="text-violet-300" />
             <Pill label="Max laws"     value={String(stats.maxLaws)}     color="text-amber-300" />
           </div>
-          <div className="grid grid-cols-2 gap-2 mb-2">
+          <div className="grid grid-cols-3 gap-2 mb-2">
             <Pill label="Avg fitness"    value={`${(stats.avgFitness * 100).toFixed(1)}%`}    color="text-teal-300" />
             <Pill label="Avg complexity" value={`${(stats.avgComplexity * 100).toFixed(1)}%`} color="text-sky-300" />
+            {stats.approxTokens != null && (
+              <Pill label="~Tokens" value={stats.approxTokens > 1000 ? `${(stats.approxTokens / 1000).toFixed(1)}k` : String(stats.approxTokens)} color="text-gray-400" />
+            )}
           </div>
+          {(stats.avgPhaseSep != null || stats.avgPredScore != null) && (
+            <div className="grid grid-cols-3 gap-2 mb-2">
+              {stats.avgPhaseSep != null && <Pill label="Avg phase sep" value={`${(stats.avgPhaseSep * 100).toFixed(1)}%`} color="text-indigo-300" />}
+              {stats.avgPredScore != null && <Pill label="Avg pred score" value={`${(stats.avgPredScore * 100).toFixed(1)}%`} color="text-cyan-300" />}
+              {stats.avgHomeostasis != null && <Pill label="Avg homeo" value={`${(stats.avgHomeostasis * 100).toFixed(1)}%`} color="text-rose-300" />}
+            </div>
+          )}
           <div className="text-[9px] text-gray-600 leading-relaxed">
             Every LLM observation is stored with its full metric context.
-            Export as JSONL (OpenAI fine-tune format) to train a model on this universe's dynamics.
+            Export as JSONL (fine-tune format) or CSV (analysis) to build a model on this universe.
             {stats.total >= 100 && (
               <span className="text-fuchsia-400 ml-1">
                 ◈ {stats.total} samples — enough for a first fine-tune run.
@@ -1246,6 +1315,7 @@ export default function UniverseSimulation() {
   const [showLibrary, setShowLibrary] = useState(false);
   const [showPresets, setShowPresets] = useState(false);
   const [showLaws, setShowLaws] = useState(false);
+  const [injectFlash, setInjectFlash] = useState(false);
   const [showChronicle, setShowChronicle] = useState(false);
   const [showAbout, setShowAbout] = useState(false);
   const [chronicleSnapshot, setChronicleSnapshot] = useState<UniverseRecord[]>([]);
@@ -1872,6 +1942,39 @@ export default function UniverseSimulation() {
     setStats(s => ({ ...s, legacyCount: 0, legacySeeded: false, lawCount: 0 }));
   }, []);
 
+  const injectPulse = useCallback((clientX: number, clientY: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas || popRef.current.length === 0) return;
+    const rect = canvas.getBoundingClientRect();
+    const u = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const v = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    const cx = Math.round(u * (S - 1));
+    const cz = Math.round(v * (S - 1));
+    const RADIUS = 3; const STRENGTH = 6;
+    for (const sub of popRef.current) {
+      for (const o of sub.obs) {
+        for (let x = 0; x < S; x++) for (let y = 0; y < S; y++) for (let z = 0; z < S; z++) {
+          const dx = x - cx, dz = z - cz;
+          const d2 = dx * dx + dz * dz;
+          if (d2 > RADIUS * RADIUS * 4) continue;
+          const w = Math.exp(-d2 / (RADIUS * RADIUS)) * (1 - y / S * 0.5);
+          const idx = x * S * S + y * S + z;
+          o[idx] = Math.max(-20, Math.min(20, o[idx] + w * STRENGTH));
+        }
+      }
+    }
+    setInjectFlash(true);
+    setTimeout(() => setInjectFlash(false), 800);
+  }, []);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onDbl = (e: MouseEvent) => { e.preventDefault(); injectPulse(e.clientX, e.clientY); };
+    canvas.addEventListener("dblclick", onDbl);
+    return () => canvas.removeEventListener("dblclick", onDbl);
+  }, [injectPulse]);
+
   const fitnessColor = stats.fitness > 0.65 ? "text-emerald-400" : stats.fitness > 0.4 ? "text-lime-400" : "text-gray-400";
   const complexityColor = stats.complexity > 0.6 ? "text-violet-400" : stats.complexity > 0.3 ? "text-purple-400" : "text-gray-500";
   const lawsColor = stats.lawCount > 0 ? "text-amber-400" : "text-gray-500";
@@ -1926,9 +2029,14 @@ export default function UniverseSimulation() {
             )}
           </div>
 
-          <div className="absolute top-3 right-3 bg-black/50 border border-gray-800 rounded-lg px-2 py-1 text-[9px] text-gray-600 font-mono">
-            drag to rotate
+          <div className="absolute top-3 right-3 bg-black/50 border border-gray-800 rounded-lg px-2 py-1 text-[9px] text-gray-600 font-mono leading-relaxed">
+            drag · rotate<br/>dbl-click · pulse
           </div>
+          {injectFlash && (
+            <div className="absolute top-3 left-3 bg-emerald-950/90 border border-emerald-600/70 rounded-lg px-2 py-1 text-[10px] text-emerald-300 font-mono animate-pulse pointer-events-none">
+              ⚡ pulse injected
+            </div>
+          )}
 
           <div className="absolute bottom-3 left-0 right-0 flex justify-center items-center gap-2 px-4">
             <div className="bg-black/65 border border-purple-900/60 rounded-lg px-3 py-1 text-xs font-mono text-purple-300 max-w-full truncate flex-shrink min-w-0">
@@ -2392,6 +2500,7 @@ export default function UniverseSimulation() {
         {showLaws && (
           <div className="mt-3 bg-gray-900 border border-emerald-900/50 rounded-xl p-3">
             <p className="text-xs text-gray-400 font-mono mb-2">Invariant laws — patterns that persist across multiple universes</p>
+            <LawScatterPlot confirmed={confirmedLaws} candidates={lawsSnapshot.filter(l => l.matchCount < LAW_MATCHES)} />
             {confirmedLaws.length === 0 ? (
               <div className="text-center py-4">
                 <p className="text-[10px] text-gray-600 mb-1">No confirmed laws yet.</p>
