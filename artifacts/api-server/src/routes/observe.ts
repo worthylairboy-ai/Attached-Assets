@@ -1,65 +1,36 @@
 import { Router } from "express";
+import { openai } from "@workspace/integrations-openai-ai-server";
 
 const router = Router();
 
 router.post("/observe", async (req, res) => {
   const stats = req.body as Record<string, unknown>;
-  const baseUrl = process.env["AI_INTEGRATIONS_OPENAI_BASE_URL"];
-  const apiKey  = process.env["AI_INTEGRATIONS_OPENAI_API_KEY"];
-
-  if (!baseUrl || !apiKey) {
-    res.status(503).json({ error: "AI integration not configured" });
-    return;
-  }
 
   const universe    = stats["universe"]    ?? 1;
-  const generation  = stats["generation"]  ?? 0;
-  const formula     = stats["phiFormula"]  ?? "?";
-  const fitness     = ((stats["fitness"] as number ?? 0) * 100).toFixed(1);
+  const tick        = stats["tick"]        ?? 0;
+  const formula     = stats["formula"]     ?? "?";
+  const fitness     = ((stats["fitness"]   as number ?? 0) * 100).toFixed(1);
   const complexity  = ((stats["complexity"] as number ?? 0) * 100).toFixed(1);
-  const stability   = (((stats["sig"] as Record<string,number>)?.stability ?? 0) * 100).toFixed(1);
-  const phase       = ((stats["psi2Phase"] as number ?? 0) * 100).toFixed(1);
-  const cross       = ((stats["psi2Cross"] as number ?? 0) * 100).toFixed(1);
-  const agentCount  = stats["agentCount"]  ?? 0;
-  const agentOldest = stats["agentOldest"] ?? 0;
-  const laws        = stats["lawCount"]    ?? 0;
+  const phaseSep    = stats["phaseSep"]    ?? 0;
   const predScore   = ((stats["predScore"] as number ?? 0) * 100).toFixed(1);
-  const homeostasis = ((stats["homeostasisScore"] as number ?? 0) * 100).toFixed(1);
-  const nnBlend     = ((stats["nnBlend"] as number ?? 0) * 100).toFixed(1);
+  const homeostasis = ((stats["homeostasis"] as number ?? 0) * 100).toFixed(1);
+  const agentCount  = stats["agentCount"]  ?? 0;
+  const laws        = stats["laws"]        ?? 0;
 
-  const prompt = `You are observing a live cellular automaton called "Yunabi Discovery Engine" — a 16³ lattice with self-evolving physics.
-
-Current state:
-• Universe #${universe}, Generation ${generation}
-• Physics rule φ(x) = ${formula}
-• Fitness ${fitness}%  |  Complexity ${complexity}%  |  Stability ${stability}%
-• Ψ₂ phase separation ${phase}% (compartment formation)  |  Cross-coupling ${cross}%
-• Neural-network physics blend ${nnBlend}% (vs GP tree)
-• Prediction score ${predScore}%  |  Homeostasis score ${homeostasis}%
-• Active agents ${agentCount}  |  Oldest agent ${agentOldest} ticks alive
-• Confirmed invariant laws ${laws}
-
-Write exactly 2 sentences of precise scientific observation. Reference specific numbers. Speak as a physicist who finds this genuinely interesting. No filler phrases.`;
+  const prompt = `Observe this cellular automaton state (tick ${tick}, universe #${universe}): rule φ(x)=${formula}, fitness=${fitness}%, complexity=${complexity}%, phase-sep=${phaseSep}%, prediction=${predScore}%, homeostasis=${homeostasis}%, agents=${agentCount}, confirmed laws=${laws}. Write 2 precise scientific sentences referencing specific numbers.`;
 
   try {
-    const response = await fetch(`${baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: "gpt-5-nano",
-        messages: [{ role: "user", content: prompt }],
-        max_tokens: 100,
-        temperature: 0.75,
-      }),
+    const completion = await openai.chat.completions.create({
+      model: "gpt-5-nano",
+      messages: [{ role: "user", content: prompt }],
+      max_completion_tokens: 8192,
     });
 
-    const data = await response.json() as { choices?: Array<{ message: { content: string } }> };
-    const text = data.choices?.[0]?.message?.content?.trim() ?? "Observation unavailable.";
+    const text = completion.choices[0]?.message?.content?.trim() ?? "";
+    req.log?.info({ tick, universe, textLen: text.length, finishReason: completion.choices[0]?.finish_reason }, "AI observe response");
     res.json({ observation: text });
-  } catch {
+  } catch (err) {
+    req.log?.error({ err }, "AI observe failed");
     res.status(500).json({ error: "AI observation failed" });
   }
 });

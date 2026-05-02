@@ -1012,6 +1012,7 @@ export default function UniverseSimulation() {
   const agentsRef = useRef<Agent[]>([]);
   // Step 3: LLM Observer
   const lastObserveTickRef = useRef(0);
+  const observerLoadingRef = useRef(false); // ref so animation loop always sees current value
 
   const [running, setRunning] = useState(true);
   const [observerText, setObserverText] = useState<string>("");
@@ -1316,8 +1317,10 @@ export default function UniverseSimulation() {
 
         // ── Step 3: LLM Observer call (every ~80 ticks, non-blocking) ──
         const OBSERVE_INTERVAL = 80;
-        if (tickRef.current - lastObserveTickRef.current >= OBSERVE_INTERVAL && bestMetrics && !observerLoading) {
+        if (tickRef.current - lastObserveTickRef.current >= OBSERVE_INTERVAL && bestMetrics && !observerLoadingRef.current) {
           lastObserveTickRef.current = tickRef.current;
+          observerLoadingRef.current = true;
+          setObserverLoading(true);
           const snapshot = {
             universe: universeRef.current,
             tick: tickRef.current,
@@ -1330,15 +1333,20 @@ export default function UniverseSimulation() {
             laws: discoveredLawsRef.current.filter(l => l.matchCount >= LAW_MATCHES).length,
             formula: bestFormula.slice(0, 80),
           };
-          setObserverLoading(true);
           fetch("/api/observe", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(snapshot),
-          }).then(r => r.json())
-            .then((d: { observation?: string }) => { if (d.observation) setObserverText(d.observation); })
+          })
+            .then(r => r.json())
+            .then((d: { observation?: string }) => {
+              if (d.observation) setObserverText(d.observation);
+            })
             .catch(() => {})
-            .finally(() => setObserverLoading(false));
+            .finally(() => {
+              observerLoadingRef.current = false;
+              setObserverLoading(false);
+            });
         }
 
         if (!dragRef.current.active) rotYRef.current += 0.005;
