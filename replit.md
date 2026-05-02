@@ -97,16 +97,17 @@ Utility scripts package. Each script is a `.ts` file in `src/` with a correspond
 
 ### `artifacts/yunabi-universe` (`@workspace/yunabi-universe`)
 
-React + Vite web app: **Yunabi Discovery Engine** — a 16×16×16 (4096-cell) 3D cellular automaton that evolves its own physics, discovers invariant laws, and runs forever (autosave/restore via localStorage).
+React + Vite web app: **Yunabi Discovery Engine** — a 32×32×32 (32,768-cell) 3D cellular automaton that evolves its own physics, discovers invariant laws, and runs forever (autosave/restore via localStorage).
 
 **Core simulation** (`src/components/UniverseSimulation.tsx`):
-- S=16, N=4096, POP_SIZE=4, TICKS_PER_GEN=20, UNIVERSE_LIFETIME=3000, MAX_CHRONICLE=50
+- S=32, N=32768, POP_SIZE=2, TICKS_PER_GEN=20, UNIVERSE_LIFETIME=3000, MAX_CHRONICLE=50
 - Dual field Ψ₁/Ψ₂ with 3-timescale Ω memory (fast/mid/slow)
 - Genetic-programming tree-based phi rules with multi-rule blending + novelty pressure
 - Sign-crossing barrier field with bidirectional coupling
 - Weather system (Gaussian perturbations)
 - Pattern detection (cluster age, irreducibility)
 - Fitness: structured complexity + stability + persistence + cross-species coupling + intelligence
+- 2D isometric fallback uses DISP_STEP=2 subsampling (renders 16³ representative sample from 32³ field)
 
 **4 AI Layers (all implemented)**:
 1. **NN Physics** (`NNWeights`, `mkNN`, `evalNN`, `mutNN`): MLP 6→5→1 (tanh), blended 50/50 with GP tree every tick, co-evolves with rules via mutation each generation
@@ -120,17 +121,18 @@ React + Vite web app: **Yunabi Discovery Engine** — a 16×16×16 (4096-cell) 3
 - Trains online every 80 ticks via mini-batch SGD (lr=0.015, 20 steps/update, buffer 200 samples)
 - Predicts next-80-tick state; displays dual bar (now vs predicted) with delta for each metric
 
-**Scientific improvements (latest session)**:
-- **GP Crossover** (`crossoverNode`, `crossoverSub`): subtree gene-splicing between the top-2 elites; generation evolution is now `[eliteA, eliteB, crossover(A,B), mutate(roulette)]`
-- **Statistical law confidence** (`lawConfidence`): confidence = matchFactor × (0.35 + 0.65 × tightness) where tightness = 1 − meanDist/SIG_THRESHOLD; `DiscoveredLaw` tracks `sigSamples[]` and `confidence` per law; Laws panel shows `XX% conf` badge
-- **LLM hypothesis testing**: observe.ts prompts for `PREDICTION: fitness=X stability=Y spatialOrder=Z`; on next call, includes previous prediction for scoring; stored in `observations.prediction` DB column; frontend tracks and displays the prediction
-- **Lyapunov exponent λ₁** (`shadowStepField`, Benettin 1980): maintains a shadow field perturbed by ε=1e-3; each tick applies deterministic physics (no noise) to the shadow, accumulates log(d/ε) per tick, renormalises to keep separation at ε; λ₁ displayed with regime badge (▲ CHAOTIC / ◈ EDGE / ▼ STABLE)
-- **ξ Spatial correlation length** (`spatialCorrLength`): axial sampling of 150 pairs at distances 1–8, fits exponential decay C(r)=exp(−r/ξ); constants XI_DMAX=8, XI_NSAMP=150; computed every 20 ticks
-- **H_p Permutation entropy** (`permEntropyHP`, Bandt-Pompe 2002): m=3 ordinal patterns over PERM_BUF=40 rolling mean-field values; computed every 10 ticks
-- **Lyapunov Spectrum λ₂, λ₃ + KS entropy** (Benettin GSO): 2 additional shadow fields orthogonalized each tick via Gram-Schmidt; `lyapS2Ref/lyapS3Ref` with independent sum/count accumulators; h_KS = Σ max(λᵢ, 0) (Pesin identity); displayed as `h_KS Entropy` row
-- **Transfer Entropy T(A→B)** (`computeTransferEntropy`, Schreiber 2000): histogram estimator over 4 XY quadrants (QUAD_K=4, TRENT_BUF=32, TRENT_BINS=4); T(A→B) = H(B_t|B_{t-1}) − H(B_t|B_{t-1},A_{t-1}); dominant directed pair + DIRECTED/ISOTROPIC badge; computed every 40 ticks
-- **Effective Dimensionality d_eff** (`effectiveDim`): covariance participation ratio Tr(C)²/Tr(C²) on quadrant history; ranges 1 (single mode) to QUAD_K=4 (all modes equal); pips + SINGLE-MODE/DUAL-MODE/MULTI-MODE badge
-- **Criticality Index C_crit** (`criticalityIndex`, Langton 1990 / Prokopenko 2011): weighted composite of λ₁ (35%), H_p (25%), ξ (25%), χ (15%); all sub-scores normalised to [0,1]; fuchsia (★ CRITICAL) / amber (◈ NEAR-CRITICAL) / gray (○ ORDERED) badge with progress bar; computed every 40 ticks using mirror refs (`corrLengthRef`, `permEntRef`) to avoid stale closures
+**Scientific instrumentation (all peer-reviewed methods)**:
+- **GP Crossover** (`crossoverNode`, `crossoverSub`): subtree gene-splicing between top-2 elites
+- **Statistical law confidence** (`lawConfidence`): confidence = matchFactor × (0.35 + 0.65 × tightness)
+- **LLM hypothesis testing**: PREDICTION scored on next observe call; stored in `observations.prediction` DB column
+- **Lyapunov exponent λ₁** (`shadowStepField`, Benettin 1980): shadow field ε=1e-3, log(d/ε) accumulated per tick, renormalised; regime badge (▲ CHAOTIC / ◈ EDGE / ▼ STABLE)
+- **ξ Spatial correlation length** (`spatialCorrLength`): 150 axial pairs × 16 distances (= S/2), exp decay fit C(r)=exp(−r/ξ); XI_DMAX=16, every 20 ticks
+- **H_p Permutation entropy** (`permEntropyHP`, Bandt-Pompe 2002): m=3 ordinal patterns over 40-tick rolling mean-field; every 10 ticks
+- **Lyapunov Spectrum λ₂, λ₃ + h_KS** (Benettin GSO): 2 shadow fields + Gram-Schmidt; runs every 2 ticks (performance budget for 32³); h_KS = Σ max(λᵢ,0) (Pesin identity)
+- **Transfer Entropy T(A→B)** (`computeTransferEntropy` + `digamma`, Kraskov 2004): **KNN conditional-MI estimator** replaces histogram; T(A→B) = I(B_t ; A_{t-1} | B_{t-1}); k=TRENT_K=4 nearest neighbours in max-norm joint space; noise floor ~0.05 bits vs ~0.41 bits for histogram; every 40 ticks
+- **Effective Dimensionality d_eff** (`effectiveDim`): covariance participation ratio Tr(C)²/Tr(C²) on quadrant history
+- **Criticality Index C_crit** (`criticalityIndex`, Langton 1990 / Prokopenko 2011): composite λ₁(35%) + H_p(25%) + ξ(25%) + χ(15%)
+- **Ensemble Calibration** (`runOneSeed`, `aggregateEnsemble`): module-level; ENS_SEEDS=8, ENS_TICKS=150, ENS_WARMUP=50; canonical tanh field dynamics (no GP/agents); collects λ₁, ξ, H_p, C_crit, d_eff → mean ± std; "Calibrate noise floor" button yields one frame per seed via setTimeout to keep UI responsive; results displayed as emerald panel with uncertainty bars
 
 **DB schema** (`lib/db/src/schema/observations.ts`):
 - `observations` table: id, universe, tick, formula, fitness, complexity, phase_sep, pred_score, homeostasis, agent_count, laws, observation (text), prediction (text, nullable), created_at

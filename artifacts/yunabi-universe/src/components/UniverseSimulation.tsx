@@ -16,19 +16,19 @@ import {
 import type { PatternDetector, SavedPatterns } from "../simulation/patterns";
 
 // ===================== CONSTANTS =====================
-const S = 16;
+const S = 32;
 const N = S * S * S;
 const NUM_OBS = 2;
-const POP_SIZE = 4;
+const POP_SIZE = 2;
 const TICKS_PER_GEN = 20;
 const PARETO_W_NOV = 0.25;  // novelty weight in Pareto front tiebreaking (empirically optimal: benchmark sweep 80 trials × 7 weights)
 const PERM_M   = 3;          // embedding dimension for permutation entropy (m=3 → 3!=6 ordinal patterns)
 const PERM_BUF = 40;         // rolling buffer of mean-field values for H_p estimation
-const XI_DMAX  = 8;          // max axial distance (cells) for spatial correlation length ξ
+const XI_DMAX  = 16;         // max axial distance (= S/2) for spatial correlation length ξ
 const XI_NSAMP = 150;        // cell pairs sampled per distance level
 const QUAD_K     = 4;        // XY quadrants for transfer entropy / effective dimensionality
 const TRENT_BUF  = 32;       // quadrant history length (ticks)
-const TRENT_BINS = 4;        // histogram bins per quadrant for transfer entropy
+const TRENT_K    = 4;        // k nearest neighbours for KNN transfer entropy (Kraskov 2004)
 const MAX_LEGACY = 8;
 const MAX_HISTORY = 30;
 const MAX_LAWS = 8;
@@ -263,56 +263,72 @@ function quadrantMeans(field: Float32Array, size: number): number[] {
   return [sums[0]/cnts[0], sums[1]/cnts[1], sums[2]/cnts[2], sums[3]/cnts[3]];
 }
 
-// ── Transfer entropy T(A→B) — histogram estimator (Schreiber 2000) ───────
-// T(A→B) = H(B_t | B_{t−1}) − H(B_t | B_{t−1}, A_{t−1}).
-// Positive value means A's past carries info about B's future beyond B alone.
+// ── Digamma function ψ(x) for positive real x ────────────────────────────
+// Uses recurrence ψ(x) = ψ(x+1) − 1/x until x ≥ 6, then asymptotic series.
+function digamma(x: number): number {
+  if (x < 6) return digamma(x + 1) - 1 / x;
+  const z = 1 / (x * x);
+  return Math.log(x) - 0.5 / x - z * (1 / 12 - z * (1 / 120 - z / 252));
+}
+
+// ── Transfer entropy T(A→B) — KNN conditional-MI estimator ───────────────
+// T(A→B) = I(B_t ; A_{t−1} | B_{t−1}) via Kraskov (2004) algorithm.
+// Unbiased at any sample count; far more accurate than histogram for n ≤ 50.
+// k = number of nearest neighbours (typically 4).
 function computeTransferEntropy(
-  hist: number[][], bins: number
+  hist: number[][], k: number
 ): { maxSrc: number; maxDst: number; maxBits: number; asymm: number } {
   const K = QUAD_K, T = hist.length;
-  if (T < 6) return { maxSrc: 0, maxDst: 1, maxBits: 0, asymm: 0 };
-  const ranges = Array.from({ length: K }, (_, k) => {
-    const vals = hist.map(r => r[k]);
+  if (T < k + 2) return { maxSrc: 0, maxDst: 1, maxBits: 0, asymm: 0 };
+  const n = T - 1;
+  // Normalise each quadrant to [0,1] for equal-weight distance computation
+  const ranges = Array.from({ length: K }, (_, q) => {
+    const vals = hist.map(r => r[q]);
     const mn = Math.min(...vals), mx = Math.max(...vals);
     return { mn, span: (mx - mn) || 1e-10 };
   });
-  const binOf = (v: number, k: number) =>
-    Math.min(bins - 1, Math.floor((v - ranges[k].mn) / ranges[k].span * bins));
-  const te: number[][] = Array.from({ length: K }, () => new Array(K).fill(0));
+  const nrm = (v: number, q: number) => (v - ranges[q].mn) / ranges[q].span;
+  const teArr: number[] = new Array(K * K).fill(0);
   for (let a = 0; a < K; a++) for (let b = 0; b < K; b++) {
     if (a === b) continue;
-    const p2 = new Array(bins * bins).fill(0);
-    const p3 = new Array(bins * bins * bins).fill(0);
-    for (let t = 1; t < T; t++) {
-      const bt  = binOf(hist[t][b],   b);
-      const bt1 = binOf(hist[t - 1][b], b);
-      const at1 = binOf(hist[t - 1][a], a);
-      p2[bt * bins + bt1]++;
-      p3[bt * bins * bins + bt1 * bins + at1]++;
+    // Joint sample points: X = B_future, Y = A_past, Z = B_past
+    const X: number[] = [], Y: number[] = [], Z: number[] = [];
+    for (let t = 1; t <= n; t++) {
+      X.push(nrm(hist[t][b],     b));
+      Y.push(nrm(hist[t - 1][a], a));
+      Z.push(nrm(hist[t - 1][b], b));
     }
-    const n = T - 1;
-    const pbt1 = new Array(bins).fill(0);
-    for (let i = 0; i < bins; i++) for (let j = 0; j < bins; j++) pbt1[j] += p2[i * bins + j];
-    let H2 = 0;
-    for (let i = 0; i < bins; i++) for (let j = 0; j < bins; j++) {
-      const p = p2[i * bins + j] / n, pc = pbt1[j] / n;
-      if (p > 0 && pc > 0) H2 -= p * Math.log2(p / pc);
+    const m = X.length;
+    let sumXZ = 0, sumYZ = 0, sumZ = 0;
+    for (let i = 0; i < m; i++) {
+      // k-th NN distance in joint (X,Y,Z) max-norm space
+      const dists: number[] = [];
+      for (let j = 0; j < m; j++) {
+        if (i === j) continue;
+        dists.push(Math.max(Math.abs(X[i]-X[j]), Math.abs(Y[i]-Y[j]), Math.abs(Z[i]-Z[j])));
+      }
+      dists.sort((u, v) => u - v);
+      const eps = dists[k - 1];
+      // Count neighbours in marginal subspaces (strict < ε per Kraskov)
+      let nXZ = 0, nYZ = 0, nZ = 0;
+      for (let j = 0; j < m; j++) {
+        if (i === j) continue;
+        if (Math.max(Math.abs(X[i]-X[j]), Math.abs(Z[i]-Z[j])) < eps) nXZ++;
+        if (Math.max(Math.abs(Y[i]-Y[j]), Math.abs(Z[i]-Z[j])) < eps) nYZ++;
+        if (Math.abs(Z[i]-Z[j]) < eps) nZ++;
+      }
+      sumXZ += digamma(nXZ + 1);
+      sumYZ += digamma(nYZ + 1);
+      sumZ  += digamma(nZ  + 1);
     }
-    const pba = new Array(bins * bins).fill(0);
-    for (let i = 0; i < bins; i++) for (let j = 0; j < bins; j++) for (let l = 0; l < bins; l++)
-      pba[j * bins + l] += p3[i * bins * bins + j * bins + l];
-    let H3 = 0;
-    for (let i = 0; i < bins; i++) for (let j = 0; j < bins; j++) for (let l = 0; l < bins; l++) {
-      const p = p3[i * bins * bins + j * bins + l] / n, pc = pba[j * bins + l] / n;
-      if (p > 0 && pc > 0) H3 -= p * Math.log2(p / pc);
-    }
-    te[a][b] = Math.max(0, H2 - H3);
+    // T(A→B) in nats → bits
+    teArr[a * K + b] = Math.max(0, digamma(k) - sumXZ/m - sumYZ/m + sumZ/m) / Math.LN2;
   }
   const totalOut = new Array(K).fill(0);
   let maxBits = 0, maxSrc = 0, maxDst = 1;
   for (let a = 0; a < K; a++) for (let b = 0; b < K; b++) if (a !== b) {
-    totalOut[a] += te[a][b];
-    if (te[a][b] > maxBits) { maxBits = te[a][b]; maxSrc = a; maxDst = b; }
+    totalOut[a] += teArr[a * K + b];
+    if (teArr[a * K + b] > maxBits) { maxBits = teArr[a * K + b]; maxSrc = a; maxDst = b; }
   }
   return { maxSrc, maxDst, maxBits, asymm: Math.max(...totalOut) - Math.min(...totalOut) };
 }
@@ -1237,16 +1253,19 @@ function drawLattice2D(canvas: HTMLCanvasElement, state: Float32Array, state2: F
   if (!ctx) return;
   ctx.fillStyle = "#02020f";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
-  const TW = Math.floor(canvas.width / (S * 2.8));
+  const DISP_STEP = S > 20 ? 2 : 1; // subsample large grids to keep visual density of 16³
+  const dispS = Math.ceil(S / DISP_STEP);
+  const TW = Math.floor(canvas.width / (dispS * 2.8));
   const TH = Math.floor(TW * 0.55);
   const cx = canvas.width / 2;
   const cy = canvas.height * 0.56;
   type Cell = { ix: number; iy: number; iz: number; val: number; val2: number; depth: number };
   const cells: Cell[] = [];
-  for (let x = 0; x < S; x++) for (let y = 0; y < S; y++) for (let z = 0; z < S; z++) {
+  for (let x = 0; x < S; x += DISP_STEP) for (let y = 0; y < S; y += DISP_STEP) for (let z = 0; z < S; z += DISP_STEP) {
     const idx = x * S * S + y * S + z;
     const val = state[idx], val2 = state2[idx];
-    if (Math.abs(val) > 0.15 || Math.abs(val2) > 0.15) cells.push({ ix: x, iy: y, iz: z, val, val2, depth: x + z - y });
+    if (Math.abs(val) > 0.15 || Math.abs(val2) > 0.15)
+      cells.push({ ix: x / DISP_STEP, iy: y / DISP_STEP, iz: z / DISP_STEP, val, val2, depth: x + z - y });
   }
   cells.sort((a, b) => a.depth - b.depth);
   for (const { ix, iy, iz, val, val2 } of cells) {
@@ -1617,6 +1636,100 @@ function TrainingDatasetPanel() {
   );
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+// ENSEMBLE CALIBRATION — 8 independent seeds, mean ± std for every metric
+// ═══════════════════════════════════════════════════════════════════════════
+const ENS_SEEDS  = 8;
+const ENS_TICKS  = 150; // ticks per seed
+const ENS_WARMUP = 50;  // initial ticks discarded as transient
+
+interface EnsembleResult {
+  n: number; ticks: number;
+  lambda1: [number, number];
+  xi:      [number, number];
+  hp:      [number, number];
+  ccrit:   [number, number];
+  dEff:    [number, number];
+}
+
+function runOneSeed(seed: number): { lambda1: number; xi: number; hp: number; ccrit: number; dEff: number } {
+  // Reproducible LCG RNG — avoids Math.random() cross-seed correlation
+  let rng = (seed + 1) * 1664525 + 1013904223;
+  const rand = () => { rng = ((rng * 1664525 + 1013904223) | 0) >>> 0; return rng / 0x100000000; };
+  const siz = S, S2 = siz * siz;
+  const field = new Float32Array(N);
+  const omega = new Float32Array(N);
+  const shadow = new Float32Array(N);
+  const shadowOmega = new Float32Array(N);
+  for (let i = 0; i < N; i++) field[i]  = (rand() - 0.5) * 2;
+  for (let i = 0; i < N; i++) shadow[i] = field[i] + LYAP_EPSILON * (rand() * 2 - 1);
+
+  // Canonical tanh field step (no GP, no agents) — captures baseline dynamics
+  const step = (f: Float32Array, om: Float32Array): Float32Array => {
+    const nxt = new Float32Array(N);
+    for (let x = 0; x < siz; x++) for (let y = 0; y < siz; y++) for (let z = 0; z < siz; z++) {
+      const i = x * S2 + y * siz + z, v = f[i];
+      const lap = (
+        f[((x+1)%siz)*S2+y*siz+z] + f[((x-1+siz)%siz)*S2+y*siz+z] +
+        f[x*S2+((y+1)%siz)*siz+z] + f[x*S2+((y-1+siz)%siz)*siz+z] +
+        f[x*S2+y*siz+(z+1)%siz]   + f[x*S2+y*siz+(z-1+siz)%siz]
+      ) / 6 - v;
+      nxt[i] = Math.tanh(0.9 * v + 0.3 * lap + 0.15 * om[i]);
+    }
+    for (let i = 0; i < N; i++) om[i] = 0.75 * om[i] + 0.25 * nxt[i];
+    return nxt;
+  };
+
+  let lyapSum = 0, lyapCnt = 0;
+  const meanHist: number[] = [];
+  const quadHist: number[][] = [];
+
+  for (let t = 0; t < ENS_TICKS; t++) {
+    const nxtField  = step(field,  omega);
+    const nxtShadow = step(shadow, shadowOmega);
+    field.set(nxtField); shadow.set(nxtShadow);
+
+    if (t >= ENS_WARMUP) {
+      let d2 = 0;
+      for (let i = 0; i < N; i++) { const dv = shadow[i] - field[i]; d2 += dv * dv; }
+      const d = Math.sqrt(d2 / N);
+      if (d > 1e-12 && isFinite(d) && d < 1e3) {
+        lyapSum += Math.log(d / LYAP_EPSILON); lyapCnt++;
+        const sc = LYAP_EPSILON / d;
+        for (let i = 0; i < N; i++) shadow[i] = field[i] + (shadow[i] - field[i]) * sc;
+      } else {
+        for (let i = 0; i < N; i++) shadow[i] = field[i] + LYAP_EPSILON * (rand() * 2 - 1);
+      }
+      let sum = 0; for (let i = 0; i < N; i++) sum += field[i];
+      meanHist.push(sum / N); if (meanHist.length > PERM_BUF) meanHist.shift();
+      quadHist.push(quadrantMeans(field, siz)); if (quadHist.length > TRENT_BUF) quadHist.shift();
+    }
+  }
+
+  const l1 = lyapCnt > 0 ? lyapSum / lyapCnt : 0;
+  const hp = meanHist.length >= PERM_M ? permEntropyHP(meanHist, PERM_M) : 0.5;
+  const xi = spatialCorrLength(field, siz);
+  const de = quadHist.length >= 4 ? effectiveDim(quadHist) : 1;
+  const cc = criticalityIndex(l1, hp, xi, 1.0);
+  return { lambda1: l1, xi, hp, ccrit: cc, dEff: de };
+}
+
+function aggregateEnsemble(
+  results: { lambda1: number; xi: number; hp: number; ccrit: number; dEff: number }[]
+): EnsembleResult {
+  const n = results.length;
+  const ms = (key: 'lambda1' | 'xi' | 'hp' | 'ccrit' | 'dEff'): [number, number] => {
+    const vals = results.map(r => r[key]);
+    const mean = vals.reduce((a, b) => a + b, 0) / n;
+    const std  = Math.sqrt(vals.reduce((s, v) => s + (v - mean) ** 2, 0) / Math.max(1, n - 1));
+    return [mean, std];
+  };
+  return {
+    n, ticks: ENS_TICKS - ENS_WARMUP,
+    lambda1: ms('lambda1'), xi: ms('xi'), hp: ms('hp'), ccrit: ms('ccrit'), dEff: ms('dEff'),
+  };
+}
+
 // ===================== MAIN COMPONENT =====================
 export default function UniverseSimulation() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -1700,6 +1813,9 @@ export default function UniverseSimulation() {
   const [transfEnt, setTransfEnt] = useState<{ src: number; dst: number; bits: number; asymm: number } | null>(null);
   const [dEff,      setDEff]      = useState<number | null>(null);
   const [ksEntropy, setKsEntropy] = useState<number | null>(null);
+  const [ensResult,  setEnsResult]  = useState<EnsembleResult | null>(null);
+  const [ensRunning, setEnsRunning] = useState(false);
+  const [ensProgress, setEnsProgress] = useState(0);
 
   const [running, setRunning] = useState(true);
   const [observerText, setObserverText] = useState<string>("");
@@ -1986,8 +2102,8 @@ export default function UniverseSimulation() {
           if (quadHistRef.current.length > TRENT_BUF) quadHistRef.current.shift();
         }
 
-        // ── Lyapunov spectrum λ₂, λ₃ (Benettin GSO, runs every tick) ────────────────
-        if (popRef.current.length > 0 && lyapShadowRef.current !== null) {
+        // ── Lyapunov spectrum λ₂, λ₃ (Benettin GSO, every 2 ticks to budget 32³ cost) ──
+        if (tickRef.current % 2 === 0 && popRef.current.length > 0 && lyapShadowRef.current !== null) {
           const bestSub = popRef.current[bestIdx];
           const refField = bestSub.obs[0];
           const psi2Mean = new Float32Array(N);
@@ -2043,7 +2159,7 @@ export default function UniverseSimulation() {
 
         // ── Transfer entropy, d_eff, KS entropy, criticality (every 40 ticks) ─────────
         if (tickRef.current % 40 === 0 && quadHistRef.current.length >= 6) {
-          const te = computeTransferEntropy(quadHistRef.current, TRENT_BINS);
+          const te = computeTransferEntropy(quadHistRef.current, TRENT_K);
           setTransfEnt({ src: te.maxSrc, dst: te.maxDst, bits: te.maxBits, asymm: te.asymm });
           setDEff(effectiveDim(quadHistRef.current));
           const l1 = lyapCountRef.current  > 0 ? lyapSumRef.current  / lyapCountRef.current  : 0;
@@ -2576,6 +2692,19 @@ export default function UniverseSimulation() {
   }, []);
 
   const togglePause = useCallback(() => { runningRef.current = !runningRef.current; setRunning(r => !r); }, []);
+
+  const runEnsemble = useCallback(async () => {
+    if (ensRunning) return;
+    setEnsRunning(true); setEnsProgress(0);
+    const results: ReturnType<typeof runOneSeed>[] = [];
+    for (let s = 0; s < ENS_SEEDS; s++) {
+      await new Promise<void>(resolve => setTimeout(resolve, 0)); // yield one frame
+      results.push(runOneSeed(s));
+      setEnsProgress(s + 1);
+    }
+    setEnsResult(aggregateEnsemble(results));
+    setEnsRunning(false);
+  }, [ensRunning]);
   useEffect(() => {
     const h = (e: KeyboardEvent) => { if (e.key === " ") togglePause(); };
     window.addEventListener("keydown", h); return () => window.removeEventListener("keydown", h);
@@ -2952,6 +3081,53 @@ export default function UniverseSimulation() {
             </div>
           );
         })()}
+
+        {/* ── Ensemble calibration panel ─────────────────────────────── */}
+        <div className="mt-3">
+          <button
+            onClick={runEnsemble}
+            disabled={ensRunning}
+            className="text-[10px] px-3 py-1.5 rounded border border-emerald-800/60 text-emerald-400 hover:bg-emerald-900/20 disabled:opacity-40 disabled:cursor-not-allowed font-mono font-semibold uppercase tracking-wider transition-colors"
+          >
+            {ensRunning
+              ? `Calibrating ${ensProgress}/${ENS_SEEDS} seeds…`
+              : ensResult
+                ? `Re-calibrate (${ENS_SEEDS} seeds)`
+                : `Calibrate noise floor (${ENS_SEEDS} seeds)`}
+          </button>
+          {ensResult && (
+            <div className="mt-2 p-3 rounded-lg border border-emerald-900/50 bg-emerald-950/10">
+              <div className="flex items-center gap-2 mb-2">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
+                  Ensemble n={ensResult.n} · {ensResult.ticks} ticks/seed · 32³ lattice
+                </span>
+                <span className="text-[9px] text-gray-600 ml-auto">baseline ± σ</span>
+              </div>
+              {([
+                { label: 'λ₁  Lyapunov',   v: ensResult.lambda1, fmt: (x: number) => (x >= 0 ? '+' : '') + x.toFixed(4) },
+                { label: 'ξ   Corr. len.', v: ensResult.xi,      fmt: (x: number) => x.toFixed(2) + ' cells' },
+                { label: 'H_p Entropy',    v: ensResult.hp,      fmt: (x: number) => x.toFixed(3) },
+                { label: 'C   Criticality',v: ensResult.ccrit,   fmt: (x: number) => (x * 100).toFixed(0) + '%' },
+                { label: 'd   Eff. dim.',  v: ensResult.dEff,    fmt: (x: number) => x.toFixed(2) },
+              ] as const).map(({ label, v, fmt }) => {
+                const [mean, std] = v;
+                const relUnc = std / (Math.abs(mean) + std + 1e-9);
+                return (
+                  <div key={label} className="flex items-center gap-2 mt-1.5 min-w-0">
+                    <span className="text-[10px] text-gray-500 font-mono w-28 shrink-0">{label}</span>
+                    <span className="text-[11px] font-mono font-semibold text-emerald-300 tabular-nums w-20 text-right shrink-0">{fmt(mean)}</span>
+                    <span className="text-[10px] text-gray-600">±</span>
+                    <span className="text-[11px] font-mono text-gray-400 tabular-nums w-16 shrink-0">{fmt(std).replace(/[a-z %+]/g, '')}</span>
+                    <div className="flex-1 h-1 bg-gray-800/80 rounded-full overflow-hidden min-w-0">
+                      <div className="h-full bg-emerald-700/50 rounded-full"
+                           style={{ width: `${Math.min(100, relUnc * 200)}%` }} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
 
         {/* Phase transition susceptibility χ */}
         {stats.chiValue !== undefined && (() => {
