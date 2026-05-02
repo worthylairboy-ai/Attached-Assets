@@ -28,11 +28,13 @@ const LS_KEY = "yunabi_legacy_v3";
 const SESSION_KEY = "yunabi_session_v1";
 const OFFSET = (S - 1) / 2;
 
-// Physics
-const OMEGA_DECAY = 0.88;    // memory field temporal decay rate
-const OMEGA_K = 0.25;        // memory → phi input coupling strength
-const MAX_DELTA = 2.5;       // causal speed limit (max state change per step)
-const NEIGHBOR_K = 0.14;     // spatial Laplacian coupling (field locality)
+// Physics — three-timescale Ω memory
+const OMEGA_FAST_DECAY = 0.50;  // ~2-3 tick memory
+const OMEGA_MID_DECAY  = 0.88;  // ~8 tick memory
+const OMEGA_SLOW_DECAY = 0.99;  // ~100 tick memory
+const OMEGA_K = 0.25;           // memory → phi coupling strength
+const MAX_DELTA = 2.5;          // causal speed limit (max state change per step)
+const NEIGHBOR_K = 0.14;        // spatial Laplacian coupling (field locality)
 
 // Law discovery
 const SIG_THRESHOLD = 0.22;  // invariant signature similarity threshold
@@ -56,27 +58,44 @@ const NEIGHBORS: number[][] = Array.from({ length: N }, (_, i) => {
 });
 
 // ===================== PHI NODE (Genetic Programming) =====================
-type NT = "const" | "input" | "op" | "cond";
+// Input vocabulary: x=self+memory(Ψ₁), y=other-species(Ψ₂), Ωf/m/s=memory timescales
+type NT = "const" | "input" | "input2" | "input_fast" | "input_mid" | "input_slow" | "op" | "cond";
 type Op = "+" | "-" | "*" | "/" | "tanh" | "sin";
 interface PN { t: NT; val?: number; op?: Op; l?: PN; r?: PN; cond?: PN; tr?: PN; fl?: PN; }
 
 const OPS: Op[] = ["+", "-", "*", "/", "tanh", "sin"];
-const NTS: NT[] = ["const", "input", "op", "cond"];
 
 function mkNode(depth = 0): PN {
-  if (depth >= 3) return Math.random() < 0.6 ? { t: "input" } : { t: "const", val: Math.random() * 2 - 1 };
-  const t = NTS[Math.floor(Math.random() * NTS.length)];
-  if (t === "const") return { t, val: Math.random() * 2 - 1 };
-  if (t === "input") return { t };
-  if (t === "op") return { t, op: OPS[Math.floor(Math.random() * OPS.length)], l: mkNode(depth + 1), r: mkNode(depth + 1) };
+  if (depth >= 3) {
+    const r = Math.random();
+    if (r < 0.30) return { t: "input" };
+    if (r < 0.48) return { t: "input2" };
+    if (r < 0.58) return { t: "input_fast" };
+    if (r < 0.66) return { t: "input_mid" };
+    if (r < 0.71) return { t: "input_slow" };
+    return { t: "const", val: Math.random() * 2 - 1 };
+  }
+  const r = Math.random();
+  if (r < 0.12) return { t: "const", val: Math.random() * 2 - 1 };
+  if (r < 0.26) return { t: "input" };
+  if (r < 0.38) return { t: "input2" };
+  if (r < 0.46) return { t: "input_fast" };
+  if (r < 0.52) return { t: "input_mid" };
+  if (r < 0.56) return { t: "input_slow" };
+  if (r < 0.78) return { t: "op", op: OPS[Math.floor(Math.random() * OPS.length)], l: mkNode(depth + 1), r: mkNode(depth + 1) };
   return { t: "cond", cond: mkNode(depth + 1), tr: mkNode(depth + 1), fl: mkNode(depth + 1) };
 }
 
-function evalNode(n: PN, x: number): number {
+// x1 = self + mid-memory (backward compat), x2 = other species, omFast/Mid/Slow = Ψ₁ timescales
+function evalNode(n: PN, x1: number, x2 = 0, omFast = 0, omMid = 0, omSlow = 0): number {
   if (n.t === "const") return n.val!;
-  if (n.t === "input") return x;
+  if (n.t === "input") return x1;
+  if (n.t === "input2") return x2;
+  if (n.t === "input_fast") return omFast;
+  if (n.t === "input_mid") return omMid;
+  if (n.t === "input_slow") return omSlow;
   if (n.t === "op") {
-    const l = evalNode(n.l!, x), r = evalNode(n.r!, x);
+    const l = evalNode(n.l!, x1, x2, omFast, omMid, omSlow), r = evalNode(n.r!, x1, x2, omFast, omMid, omSlow);
     if (n.op === "+") return l + r;
     if (n.op === "-") return l - r;
     if (n.op === "*") return l * r;
@@ -84,7 +103,7 @@ function evalNode(n: PN, x: number): number {
     if (n.op === "tanh") return Math.tanh(l);
     if (n.op === "sin") return Math.sin(l);
   }
-  if (n.t === "cond") return evalNode(n.cond!, x) > 0 ? evalNode(n.tr!, x) : evalNode(n.fl!, x);
+  if (n.t === "cond") return evalNode(n.cond!, x1, x2, omFast, omMid, omSlow) > 0 ? evalNode(n.tr!, x1, x2, omFast, omMid, omSlow) : evalNode(n.fl!, x1, x2, omFast, omMid, omSlow);
   return 0;
 }
 
@@ -99,6 +118,10 @@ function descNode(n: PN, d = 0): string {
   if (d > 2) return "…";
   if (n.t === "const") return n.val!.toFixed(2);
   if (n.t === "input") return "x";
+  if (n.t === "input2") return "y";
+  if (n.t === "input_fast") return "Ωf";
+  if (n.t === "input_mid") return "Ωm";
+  if (n.t === "input_slow") return "Ωs";
   if (n.t === "op") {
     if (n.op === "tanh" || n.op === "sin") return `${n.op}(${descNode(n.l!, d + 1)})`;
     return `(${descNode(n.l!, d + 1)}${n.op}${descNode(n.r!, d + 1)})`;
@@ -149,11 +172,23 @@ interface SigAcc { meanAbs: number; energyRatio: number; spatialOrder: number; s
 
 interface SubLat {
   alpha: number; beta: number; gamma: number; theta: number;
+  // Ψ₁ — primary species
   obs: Float32Array[];
-  omega: Float32Array;       // Ω memory field per cell
+  omegaFast: Float32Array;   // fast (~2-3 tick) memory
+  omegaMid:  Float32Array;   // mid  (~8 tick)   memory
+  omegaSlow: Float32Array;   // slow (~100 tick)  memory
   rules: PN[];
-  weights: number[];         // per-rule blending weights
-  mass: Float32Array; momentum: Float32Array; prevCombined: Float32Array;
+  weights: number[];
+  // Ψ₂ — second coupled species (enables cross-catalysis + compartmentalization)
+  obs2: Float32Array[];
+  omega2Fast: Float32Array;
+  omega2Mid:  Float32Array;
+  omega2Slow: Float32Array;
+  rules2: PN[];
+  weights2: number[];
+  // Shared dynamics
+  mass: Float32Array; momentum: Float32Array; momentum2: Float32Array;
+  prevCombined: Float32Array; prevCombined2: Float32Array;
   sigAcc: SigAcc;
 }
 
@@ -163,6 +198,8 @@ interface Metrics {
   meanSpeed: number; energyRatio: number;
   complexity: number; fitness: number;
   sig: InvariantSig;
+  phaseSeparation: number;  // fraction of cells where Ψ₁·Ψ₂ < 0 (proto-compartments)
+  crossCoupling: number;    // normalized |crossCorr(Ψ₁,Ψ₂)| (autocatalytic coupling strength)
 }
 
 function randn(): number {
@@ -175,6 +212,8 @@ function randn(): number {
 function mkSubLat(): SubLat {
   const base = new Float32Array(N);
   for (let i = 0; i < N; i++) base[i] = randn();
+  const base2 = new Float32Array(N);
+  for (let i = 0; i < N; i++) base2[i] = randn() * 0.6;
   const mass = new Float32Array(N);
   for (let i = 0; i < N; i++) mass[i] = Math.abs(randn()) + 0.1;
   return {
@@ -187,72 +226,121 @@ function mkSubLat(): SubLat {
       for (let i = 0; i < N; i++) o[i] = base[i] + 0.1 * randn();
       return o;
     }),
-    omega: new Float32Array(N),
+    omegaFast: new Float32Array(N),
+    omegaMid:  new Float32Array(N),
+    omegaSlow: new Float32Array(N),
     rules: [mkNode(), mkNode()],
     weights: [0.7 + Math.random() * 0.3, 0.5 + Math.random() * 0.5],
-    mass, momentum: new Float32Array(N), prevCombined: new Float32Array(N),
+    obs2: Array.from({ length: NUM_OBS }, () => {
+      const o = new Float32Array(N);
+      for (let i = 0; i < N; i++) o[i] = base2[i] + 0.1 * randn();
+      return o;
+    }),
+    omega2Fast: new Float32Array(N),
+    omega2Mid:  new Float32Array(N),
+    omega2Slow: new Float32Array(N),
+    rules2: [mkNode(), mkNode()],
+    weights2: [0.7 + Math.random() * 0.3, 0.5 + Math.random() * 0.5],
+    mass, momentum: new Float32Array(N), momentum2: new Float32Array(N),
+    prevCombined: new Float32Array(N), prevCombined2: new Float32Array(N),
     sigAcc: { meanAbs: 0, energyRatio: 0, spatialOrder: 0, stability: 0, count: 0 },
   };
 }
 
-function stepSubLat(sub: SubLat): [Metrics, Float32Array] {
-  // ── Step each observer: locality + memory + multi-rule blend + causality clamp ──
+function stepSubLat(sub: SubLat): [Metrics, Float32Array, Float32Array] {
+  // Precompute current species means for cross-species coupling inputs
+  const psi1Mean = new Float32Array(N);
+  const psi2Mean = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    psi1Mean[i] = sub.obs.reduce((s, o) => s + o[i], 0) / NUM_OBS;
+    psi2Mean[i] = sub.obs2.reduce((s, o) => s + o[i], 0) / NUM_OBS;
+  }
+
+  // ── Step Ψ₁ observers: φ₁(x₁+Ω, Ψ₂, Ωf, Ωm, Ωs) ──
   for (let k = 0; k < NUM_OBS; k++) {
     const obs = sub.obs[k];
     const next = new Float32Array(N);
-
-    // Spatial Laplacian (nearest-neighbor coupling)
     const laplacian = new Float32Array(N);
     for (let i = 0; i < N; i++) {
       let lap = 0;
       for (const ni of NEIGHBORS[i]) lap += obs[ni] - obs[i];
       laplacian[i] = lap / Math.max(NEIGHBORS[i].length, 1);
     }
-
     for (let i = 0; i < N; i++) {
-      // Memory-augmented input: x̃ = x + k·Ω
-      const xMem = obs[i] + OMEGA_K * sub.omega[i];
-
-      // Weighted multi-rule blend: φ(x̃) = Σ wᵢ·φᵢ(x̃) / Σ wᵢ
+      const x1 = obs[i] + OMEGA_K * sub.omegaMid[i]; // self + mid-memory (backward compat)
       let phi = 0, wSum = 0;
       for (let r = 0; r < sub.rules.length; r++) {
         const w = Math.max(0.01, sub.weights[r]);
-        phi += w * evalNode(sub.rules[r], xMem);
+        phi += w * evalNode(sub.rules[r], x1, psi2Mean[i], sub.omegaFast[i], sub.omegaMid[i], sub.omegaSlow[i]);
         wSum += w;
       }
       phi /= wSum;
-
-      // Proposed update with spatial coupling and noise
       const proposed = obs[i] + sub.alpha * phi + NEIGHBOR_K * laplacian[i] + sub.beta * randn();
-
-      // Finite propagation: causal clamp δ ∈ [-c, +c]
       const delta = Math.max(-MAX_DELTA, Math.min(MAX_DELTA, proposed - obs[i]));
       next[i] = Math.max(-20, Math.min(20, obs[i] + delta));
     }
     for (let i = 0; i < N; i++) obs[i] = next[i];
   }
 
-  // ── Update Ω memory field: Ω[i] = decay·Ω[i] + (1−decay)·x[i] ──
+  // ── Step Ψ₂ observers: φ₂(x₂+Ω₂, Ψ₁, Ω₂f, Ω₂m, Ω₂s) ──
+  for (let k = 0; k < NUM_OBS; k++) {
+    const obs2 = sub.obs2[k];
+    const next2 = new Float32Array(N);
+    const laplacian2 = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      let lap = 0;
+      for (const ni of NEIGHBORS[i]) lap += obs2[ni] - obs2[i];
+      laplacian2[i] = lap / Math.max(NEIGHBORS[i].length, 1);
+    }
+    for (let i = 0; i < N; i++) {
+      const x2 = obs2[i] + OMEGA_K * sub.omega2Mid[i]; // Ψ₂ self + mid-memory
+      let phi2 = 0, wSum2 = 0;
+      for (let r = 0; r < sub.rules2.length; r++) {
+        const w = Math.max(0.01, sub.weights2[r]);
+        phi2 += w * evalNode(sub.rules2[r], x2, psi1Mean[i], sub.omega2Fast[i], sub.omega2Mid[i], sub.omega2Slow[i]);
+        wSum2 += w;
+      }
+      phi2 /= wSum2;
+      const proposed2 = obs2[i] + sub.alpha * phi2 + NEIGHBOR_K * laplacian2[i] + sub.beta * randn();
+      const delta2 = Math.max(-MAX_DELTA, Math.min(MAX_DELTA, proposed2 - obs2[i]));
+      next2[i] = Math.max(-20, Math.min(20, obs2[i] + delta2));
+    }
+    for (let i = 0; i < N; i++) obs2[i] = next2[i];
+  }
+
+  // ── Update Ω memory — three timescales for both species ──
   for (let i = 0; i < N; i++) {
-    const mean = sub.obs.reduce((s, o) => s + o[i], 0) / NUM_OBS;
-    sub.omega[i] = OMEGA_DECAY * sub.omega[i] + (1 - OMEGA_DECAY) * mean;
+    const m1 = sub.obs.reduce((s, o) => s + o[i], 0) / NUM_OBS;
+    sub.omegaFast[i] = OMEGA_FAST_DECAY * sub.omegaFast[i] + (1 - OMEGA_FAST_DECAY) * m1;
+    sub.omegaMid[i]  = OMEGA_MID_DECAY  * sub.omegaMid[i]  + (1 - OMEGA_MID_DECAY)  * m1;
+    sub.omegaSlow[i] = OMEGA_SLOW_DECAY * sub.omegaSlow[i] + (1 - OMEGA_SLOW_DECAY) * m1;
+    const m2 = sub.obs2.reduce((s, o) => s + o[i], 0) / NUM_OBS;
+    sub.omega2Fast[i] = OMEGA_FAST_DECAY * sub.omega2Fast[i] + (1 - OMEGA_FAST_DECAY) * m2;
+    sub.omega2Mid[i]  = OMEGA_MID_DECAY  * sub.omega2Mid[i]  + (1 - OMEGA_MID_DECAY)  * m2;
+    sub.omega2Slow[i] = OMEGA_SLOW_DECAY * sub.omega2Slow[i] + (1 - OMEGA_SLOW_DECAY) * m2;
   }
 
   // ── Observer entanglement (pull toward consensus) ──
   for (let i = 0; i < N; i++) {
-    const mean = sub.obs.reduce((s, o) => s + o[i], 0) / NUM_OBS;
-    for (let k = 0; k < NUM_OBS; k++) sub.obs[k][i] += sub.gamma * (mean - sub.obs[k][i]);
+    const mean1 = sub.obs.reduce((s, o) => s + o[i], 0) / NUM_OBS;
+    for (let k = 0; k < NUM_OBS; k++) sub.obs[k][i] += sub.gamma * (mean1 - sub.obs[k][i]);
+    const mean2 = sub.obs2.reduce((s, o) => s + o[i], 0) / NUM_OBS;
+    for (let k = 0; k < NUM_OBS; k++) sub.obs2[k][i] += sub.gamma * (mean2 - sub.obs2[k][i]);
   }
 
-  // ── Combined field ──
+  // ── Combined fields ──
   const combined = new Float32Array(N);
+  const combined2 = new Float32Array(N);
   for (let i = 0; i < N; i++) {
-    combined[i] = sub.obs.reduce((s, o) => s + o[i], 0) / NUM_OBS;
-    sub.momentum[i] = 0.97 * sub.momentum[i] + 0.03 * combined[i];
+    combined[i]  = sub.obs.reduce((s, o) => s + o[i], 0) / NUM_OBS;
+    combined2[i] = sub.obs2.reduce((s, o) => s + o[i], 0) / NUM_OBS;
+    sub.momentum[i]  = 0.97 * sub.momentum[i]  + 0.03 * combined[i];
+    sub.momentum2[i] = 0.97 * sub.momentum2[i] + 0.03 * combined2[i];
   }
 
-  // ── Metrics ──
+  // ── Metrics (Ψ₁ primary + cross-species coupling) ──
   let stable = 0, excited = 0, Ek = 0, Ep = 0, sumAbs = 0, temporalChange = 0, spatialCorr = 0;
+  let phaseSepCount = 0, crossCorr = 0;
   for (let i = 0; i < N; i++) {
     const v = combined[i], m = sub.momentum[i];
     if (Math.abs(v) < 5) stable++;
@@ -261,8 +349,9 @@ function stepSubLat(sub: SubLat): [Metrics, Float32Array] {
     Ep += 0.5 * sub.mass[i] * v * v;
     sumAbs += Math.abs(v);
     temporalChange += Math.abs(v - sub.prevCombined[i]);
+    if (combined[i] * combined2[i] < 0) phaseSepCount++;
+    crossCorr += combined[i] * combined2[i];
   }
-  // Spatial autocorrelation: Σ v[i]·v[j] for all neighbor pairs
   for (let i = 0; i < N; i++)
     for (const ni of NEIGHBORS[i]) spatialCorr += combined[i] * combined[ni];
 
@@ -282,15 +371,11 @@ function stepSubLat(sub: SubLat): [Metrics, Float32Array] {
 
   const Et = Ek + Ep;
   const energyRatio = Et > 0 ? Ek / Et : 0;
-  // Spatial order: normalized neighbor correlation → [0,1]
   const avgPairs = N * 4.67;
   const spatialOrder = Math.min(1, Math.max(0, spatialCorr / (avgPairs * (meanAbs * meanAbs + 0.1)) * 0.5 + 0.5));
   const stability = Math.exp(-temporalRate * 2);
-
-  // ── Invariant signature ──
   const sig: InvariantSig = { meanAbs, energyRatio, spatialOrder, stability };
 
-  // Update running signature accumulator (EMA)
   const acc = sub.sigAcc;
   acc.meanAbs = acc.meanAbs * 0.95 + meanAbs * 0.05;
   acc.energyRatio = acc.energyRatio * 0.95 + energyRatio * 0.05;
@@ -298,21 +383,27 @@ function stepSubLat(sub: SubLat): [Metrics, Float32Array] {
   acc.stability = acc.stability * 0.95 + stability * 0.05;
   acc.count++;
 
-  // ── Fitness: stability_of_invariants + persistence + structured_complexity ──
   const structuredComplexity = spatialVariety * 0.35 + temporalRate * 0.25 + (edgeCells / N) * 0.25 + spatialOrder * 0.15;
   const invStability = stability * 0.5 + (1 - Math.abs(energyRatio - 0.5)) * 0.5;
   const persistence = Math.min(1, meanAbs / 5);
-  const fitness = structuredComplexity * 0.40 + invStability * 0.35 + persistence * 0.25;
+
+  // Cross-species coupling bonus: reward phase separation and non-trivial interactions
+  const phaseSeparation = phaseSepCount / N;
+  const crossCoupling = Math.min(1, Math.abs(crossCorr / N) / Math.max(meanAbs * meanAbs + 0.1, 0.1));
+  const crossBonus = Math.min(0.09, Math.max(phaseSeparation * 0.15, crossCoupling * 0.10));
+  const fitness = structuredComplexity * 0.37 + invStability * 0.32 + persistence * 0.22 + crossBonus;
 
   sub.prevCombined.set(combined);
+  sub.prevCombined2.set(combined2);
   let edSum = 0;
   for (let i = 0; i < N; i++) edSum += Math.abs(sub.obs[0][i] - sub.obs[NUM_OBS - 1][i]);
 
   return [
     { SI: (stable / N) * 100, ESR: (excited / N) * 100, ED: edSum / N,
       Ep, Ek, Et, meanSpeed: sub.momentum.reduce((s, v) => s + Math.abs(v), 0) / N,
-      energyRatio, complexity: structuredComplexity, fitness, sig },
+      energyRatio, complexity: structuredComplexity, fitness, sig, phaseSeparation, crossCoupling },
     combined,
+    combined2,
   ];
 }
 
@@ -324,9 +415,12 @@ function mutateSub(sub: SubLat): SubLat {
   n.theta = sub.theta;
   n.rules = sub.rules.map(r => mutNode(r));
   n.weights = sub.weights.map(w => Math.max(0.01, w * (0.75 + Math.random() * 0.5)));
-  // Occasionally add a new rule or drop to 2
   if (Math.random() < 0.25 && n.rules.length < 3) { n.rules.push(mkNode()); n.weights.push(0.4 + Math.random() * 0.4); }
   if (n.rules.length > 3) { n.rules = n.rules.slice(0, 3); n.weights = n.weights.slice(0, 3); }
+  n.rules2 = sub.rules2.map(r => mutNode(r));
+  n.weights2 = sub.weights2.map(w => Math.max(0.01, w * (0.75 + Math.random() * 0.5)));
+  if (Math.random() < 0.25 && n.rules2.length < 3) { n.rules2.push(mkNode()); n.weights2.push(0.4 + Math.random() * 0.4); }
+  if (n.rules2.length > 3) { n.rules2 = n.rules2.slice(0, 3); n.weights2 = n.weights2.slice(0, 3); }
   return n;
 }
 
@@ -339,8 +433,15 @@ interface LegacyRule {
 
 interface SavedSubLat {
   alpha: number; beta: number; gamma: number; theta: number;
-  obs: number[][]; omega: number[]; rules: PN[]; weights: number[];
-  mass: number[]; momentum: number[]; prevCombined: number[];
+  obs: number[][];
+  omega?: number[];          // legacy single omega (backward compat)
+  omegaFast?: number[]; omegaMid?: number[]; omegaSlow?: number[];
+  rules: PN[]; weights: number[];
+  obs2?: number[][];
+  omega2Fast?: number[]; omega2Mid?: number[]; omega2Slow?: number[];
+  rules2?: PN[]; weights2?: number[];
+  mass: number[]; momentum: number[]; momentum2?: number[];
+  prevCombined: number[]; prevCombined2?: number[];
   sigAcc: SigAcc;
 }
 
@@ -449,13 +550,15 @@ const _pos = new THREE.Vector3();
 const _quat = new THREE.Quaternion();
 const _scale = new THREE.Vector3();
 
-function updateScene(ctx: ThreeCtx, state: Float32Array, rotY: number) {
+function updateScene(ctx: ThreeCtx, state: Float32Array, state2: Float32Array, rotY: number) {
   const { mesh, pivot, renderer, scene, camera } = ctx;
   for (let i = 0; i < N; i++) {
-    const v = state[i];
-    const abs = Math.abs(v);
-    const intensity = Math.min(1, abs / 8);
-    const s = intensity < 0.04 ? 0 : 0.18 + intensity * 0.72;
+    const v  = state[i];
+    const v2 = state2[i];
+    const intensity  = Math.min(1, Math.abs(v)  / 8);
+    const intensity2 = Math.min(1, Math.abs(v2) / 8);
+    const totalInt = Math.max(intensity, intensity2);
+    const s = totalInt < 0.04 ? 0 : 0.18 + totalInt * 0.72;
     const xi = Math.floor(i / (S * S));
     const yi = Math.floor((i % (S * S)) / S);
     const zi = i % S;
@@ -464,10 +567,15 @@ function updateScene(ctx: ThreeCtx, state: Float32Array, rotY: number) {
     _mat.compose(_pos, _quat, _scale);
     mesh.setMatrixAt(i, _mat);
     const baseHue = ((xi * 0.27 + yi * 0.41 + zi * 0.17) % 1 + 1) % 1;
-    const signBias = v > 0 ? 0.02 : 0.62;
-    const hue = (baseHue * (1 - intensity * 0.7) + signBias * (intensity * 0.7)) % 1;
-    const sat = 0.55 + intensity * 0.45;
-    const light = 0.32 + intensity * 0.45;
+    // Ψ₁: warm (orange/red) vs cool (cyan/blue) by sign
+    const psi1Bias = v  > 0 ? 0.04 : 0.60;
+    // Ψ₂: green vs purple — distinct palette so two-species regions show as mixed color
+    const psi2Bias = v2 > 0 ? 0.33 : 0.78;
+    const denom = intensity + intensity2 + 1e-6;
+    const mixedBias = (psi1Bias * intensity + psi2Bias * intensity2) / denom;
+    const hue = (baseHue * (1 - totalInt * 0.72) + mixedBias * (totalInt * 0.72)) % 1;
+    const sat = 0.55 + totalInt * 0.45;
+    const light = 0.32 + totalInt * 0.45;
     _color.setHSL(hue, sat, light);
     mesh.setColorAt(i, _color);
   }
@@ -513,7 +621,7 @@ function buildThreeCtx(canvas: HTMLCanvasElement): ThreeCtx | null {
 }
 
 // ===================== 2D ISOMETRIC FALLBACK =====================
-function drawLattice2D(canvas: HTMLCanvasElement, state: Float32Array) {
+function drawLattice2D(canvas: HTMLCanvasElement, state: Float32Array, state2: Float32Array) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   ctx.fillStyle = "#02020f";
@@ -522,21 +630,28 @@ function drawLattice2D(canvas: HTMLCanvasElement, state: Float32Array) {
   const TH = Math.floor(TW * 0.55);
   const cx = canvas.width / 2;
   const cy = canvas.height * 0.56;
-  type Cell = { ix: number; iy: number; iz: number; val: number; depth: number };
+  type Cell = { ix: number; iy: number; iz: number; val: number; val2: number; depth: number };
   const cells: Cell[] = [];
   for (let x = 0; x < S; x++) for (let y = 0; y < S; y++) for (let z = 0; z < S; z++) {
-    const val = state[x * S * S + y * S + z];
-    if (Math.abs(val) > 0.15) cells.push({ ix: x, iy: y, iz: z, val, depth: x + z - y });
+    const idx = x * S * S + y * S + z;
+    const val = state[idx], val2 = state2[idx];
+    if (Math.abs(val) > 0.15 || Math.abs(val2) > 0.15) cells.push({ ix: x, iy: y, iz: z, val, val2, depth: x + z - y });
   }
   cells.sort((a, b) => a.depth - b.depth);
-  for (const { ix, iy, iz, val } of cells) {
+  for (const { ix, iy, iz, val, val2 } of cells) {
     const px = cx + (ix - iz) * TW;
     const py = cy + (ix + iz) * TH * 0.5 - iy * TH;
-    const intensity = Math.min(1, Math.abs(val) / 5);
+    const int1 = Math.min(1, Math.abs(val)  / 5);
+    const int2 = Math.min(1, Math.abs(val2) / 5);
+    const intensity = Math.max(int1, int2);
     const alpha = 0.5 + intensity * 0.5;
     const bright = Math.floor(120 + intensity * 135);
     const baseHue = ((ix * 0.27 + iy * 0.41 + iz * 0.17) % 1 + 1) % 1;
-    const h = Math.floor((baseHue * 360 + (val > 0 ? 0 : 180)) % 360);
+    const psi1H = (val  > 0 ? 15  : 200) / 360;
+    const psi2H = (val2 > 0 ? 120 : 280) / 360;
+    const denom = int1 + int2 + 1e-6;
+    const mixedH = (psi1H * int1 + psi2H * int2) / denom;
+    const h = Math.floor((baseHue * (1 - intensity * 0.7) + mixedH * (intensity * 0.7)) * 360) % 360;
     ctx.beginPath();
     ctx.moveTo(px, py - TH * 0.5); ctx.lineTo(px + TW * 0.88, py);
     ctx.lineTo(px, py + TH * 0.5); ctx.lineTo(px - TW * 0.88, py);
@@ -551,26 +666,49 @@ function serializeSubLat(sub: SubLat): SavedSubLat {
   return {
     alpha: sub.alpha, beta: sub.beta, gamma: sub.gamma, theta: sub.theta,
     obs: sub.obs.map(o => Array.from(o)),
-    omega: Array.from(sub.omega),
-    rules: sub.rules,
-    weights: [...sub.weights],
+    omegaFast: Array.from(sub.omegaFast),
+    omegaMid:  Array.from(sub.omegaMid),
+    omegaSlow: Array.from(sub.omegaSlow),
+    rules: sub.rules, weights: [...sub.weights],
+    obs2: sub.obs2.map(o => Array.from(o)),
+    omega2Fast: Array.from(sub.omega2Fast),
+    omega2Mid:  Array.from(sub.omega2Mid),
+    omega2Slow: Array.from(sub.omega2Slow),
+    rules2: sub.rules2, weights2: [...sub.weights2],
     mass: Array.from(sub.mass),
     momentum: Array.from(sub.momentum),
+    momentum2: Array.from(sub.momentum2),
     prevCombined: Array.from(sub.prevCombined),
+    prevCombined2: Array.from(sub.prevCombined2),
     sigAcc: { ...sub.sigAcc },
   };
 }
 
 function reviveSubLat(saved: SavedSubLat): SubLat {
+  const sz = saved.obs[0].length;
+  const legacy = (saved as { omega?: number[] }).omega;
+  const omegaFast = saved.omegaFast ? Float32Array.from(saved.omegaFast) : new Float32Array(sz);
+  const omegaMid  = saved.omegaMid  ? Float32Array.from(saved.omegaMid)  : (legacy ? Float32Array.from(legacy) : new Float32Array(sz));
+  const omegaSlow = saved.omegaSlow ? Float32Array.from(saved.omegaSlow) : (legacy ? Float32Array.from(legacy) : new Float32Array(sz));
+  const obs2 = saved.obs2
+    ? saved.obs2.map(o => Float32Array.from(o))
+    : Array.from({ length: NUM_OBS }, () => { const a = new Float32Array(sz); for (let i = 0; i < sz; i++) a[i] = (Math.random() * 2 - 1) * 0.5; return a; });
   return {
     alpha: saved.alpha, beta: saved.beta, gamma: saved.gamma, theta: saved.theta,
     obs: saved.obs.map(o => Float32Array.from(o)),
-    omega: Float32Array.from(saved.omega),
-    rules: saved.rules,
-    weights: saved.weights,
+    omegaFast, omegaMid, omegaSlow,
+    rules: saved.rules, weights: saved.weights,
+    obs2,
+    omega2Fast: saved.omega2Fast ? Float32Array.from(saved.omega2Fast) : new Float32Array(sz),
+    omega2Mid:  saved.omega2Mid  ? Float32Array.from(saved.omega2Mid)  : new Float32Array(sz),
+    omega2Slow: saved.omega2Slow ? Float32Array.from(saved.omega2Slow) : new Float32Array(sz),
+    rules2:   saved.rules2   ?? [mkNode(), mkNode()],
+    weights2: saved.weights2 ?? [0.8, 0.5],
     mass: Float32Array.from(saved.mass),
-    momentum: Float32Array.from(saved.momentum),
-    prevCombined: Float32Array.from(saved.prevCombined),
+    momentum:  Float32Array.from(saved.momentum),
+    momentum2: saved.momentum2 ? Float32Array.from(saved.momentum2) : new Float32Array(sz),
+    prevCombined:  Float32Array.from(saved.prevCombined),
+    prevCombined2: saved.prevCombined2 ? Float32Array.from(saved.prevCombined2) : new Float32Array(sz),
     sigAcc: saved.sigAcc,
   };
 }
@@ -619,6 +757,9 @@ interface VisStats {
   newBursts?: number; noveltyDrought?: number;
   // Multi-rule blend
   ruleFormulas?: string[]; ruleFitnesses?: number[]; ruleWeights?: number[][];
+  // Cross-species coupling (Ψ₂)
+  psi2Phase?: number;   // phase separation fraction (0=mixed, 1=fully separated)
+  psi2Cross?: number;   // cross-species coupling strength
   // Universe progress
   ticksRemaining?: number;
   universeProgress?: number; // 0–1
@@ -661,6 +802,7 @@ export default function UniverseSimulation() {
   const popRef = useRef<SubLat[]>([]);
   const fitnessScoresRef = useRef<number[]>([]);
   const combinedRef = useRef<Float32Array>(new Float32Array(N));
+  const combined2Ref = useRef<Float32Array>(new Float32Array(N));
   const legacyRef = useRef<LegacyRule[]>([]);
   const discoveredLawsRef = useRef<DiscoveredLaw[]>([]);
   const bestFitnessRef = useRef(0);
@@ -806,7 +948,7 @@ export default function UniverseSimulation() {
 
         for (let i = 0; i < popRef.current.length; i++) {
           const sub = popRef.current[i];
-          const [metrics, combined] = stepSubLat(sub);
+          const [metrics, combined, combined2] = stepSubLat(sub);
           // Novelty pressure: reward formulas that are new to the gene pool
           const formulaKey = descNode(sub.rules[0]);
           const seenCount = seenFormulasRef.current.get(formulaKey) ?? 0;
@@ -814,7 +956,8 @@ export default function UniverseSimulation() {
           const effectiveFitness = Math.min(1, metrics.fitness + noveltyBonus);
           fitnessScoresRef.current[i] = (fitnessScoresRef.current[i] ?? 0) * 0.9 + effectiveFitness * 0.1;
           if (metrics.fitness > bestF) {
-            bestF = metrics.fitness; bestMetrics = metrics; combinedRef.current = combined;
+            bestF = metrics.fitness; bestMetrics = metrics;
+            combinedRef.current = combined; combined2Ref.current = combined2;
             bestFormula = sub.rules.length > 1
               ? sub.rules.map((r, j) => `${sub.weights[j].toFixed(1)}·${descNode(r)}`).join(" + ")
               : descNode(sub.rules[0]);
@@ -845,9 +988,15 @@ export default function UniverseSimulation() {
               const o = sub.obs[k];
               for (let i = 0; i < N; i++) o[i] += randn() * 1.2;
             }
+            for (let k = 0; k < sub.obs2.length; k++) {
+              const o = sub.obs2[k];
+              for (let i = 0; i < N; i++) o[i] += randn() * 1.2;
+            }
             for (let i = 0; i < N; i++) {
-              sub.omega[i] *= 0.5;
-              sub.momentum[i] += randn() * 0.3;
+              sub.omegaFast[i] *= 0.5; sub.omegaMid[i] *= 0.5; sub.omegaSlow[i] *= 0.5;
+              sub.omega2Fast[i] *= 0.5; sub.omega2Mid[i] *= 0.5; sub.omega2Slow[i] *= 0.5;
+              sub.momentum[i]  += randn() * 0.3;
+              sub.momentum2[i] += randn() * 0.3;
             }
           }
           // Replace the worst-performing sublattice with a fresh one for genetic diversity
@@ -910,9 +1059,9 @@ export default function UniverseSimulation() {
         const ctx = threeRef.current;
         if (ctx) {
           ctx.pivot.rotation.x = pitchRef.current;
-          updateScene(ctx, combinedRef.current, rotYRef.current);
+          updateScene(ctx, combinedRef.current, combined2Ref.current, rotYRef.current);
         } else if (canvasRef.current) {
-          drawLattice2D(canvasRef.current, combinedRef.current);
+          drawLattice2D(canvasRef.current, combinedRef.current, combined2Ref.current);
         }
 
         // Evolve population every generation
@@ -1010,6 +1159,8 @@ export default function UniverseSimulation() {
             legacyCount: legacyRef.current.length,
             lawCount: confirmedLaws, sig: m.sig,
             revivals: revivalsRef.current,
+            psi2Phase: m.phaseSeparation,
+            psi2Cross: m.crossCoupling,
             events: eventsRef.current.slice(-20),
             ruleFormulas: popRef.current.map(sub =>
               sub.rules.length > 1
@@ -1329,6 +1480,34 @@ export default function UniverseSimulation() {
             </div>
           );
         })()}
+
+        {/* Ψ₂ cross-species coupling panel */}
+        {stats.psi2Phase !== undefined && (
+          <div className="mt-3 p-3 bg-gray-900/60 border border-gray-800 rounded-lg">
+            <div className="text-[10px] text-gray-500 uppercase tracking-wider mb-2">
+              Ψ₂ Second Species · cross-catalytic coupling
+            </div>
+            <div className="space-y-1.5">
+              <SigBar
+                label="Phase sep."
+                value={stats.psi2Phase ?? 0}
+                color={`${(stats.psi2Phase ?? 0) > 0.3 ? "bg-emerald-500" : "bg-gray-600"}`}
+              />
+              <SigBar
+                label="Cross-couple"
+                value={stats.psi2Cross ?? 0}
+                color={`${(stats.psi2Cross ?? 0) > 0.2 ? "bg-violet-500" : "bg-gray-600"}`}
+              />
+            </div>
+            <div className="mt-1.5 text-[9px] text-gray-600">
+              {(stats.psi2Phase ?? 0) > 0.4
+                ? "⬡ Domain separation active — proto-compartments forming"
+                : (stats.psi2Cross ?? 0) > 0.3
+                ? "⬡ Strong cross-coupling — autocatalytic interaction detected"
+                : "⬡ Ψ₁ (warm) · Ψ₂ (green) — evolving toward coupling"}
+            </div>
+          </div>
+        )}
 
         {/* Event log */}
         {(stats.events?.length ?? 0) > 0 && (
