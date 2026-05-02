@@ -272,26 +272,62 @@ function UserNav() {
   const { user, isLoaded } = useUser();
   const { signOut } = useClerk();
   const isAdmin = user?.publicMetadata?.role === "admin";
+  const [claiming, setClaiming] = useState(false);
+  const [claimMsg, setClaimMsg] = useState("");
+
+  async function claimAdmin() {
+    setClaiming(true);
+    setClaimMsg("");
+    try {
+      const res = await fetch("/api/admin/claim", { method: "POST", credentials: "include" });
+      const data = await res.json();
+      if (res.ok) {
+        setClaimMsg("Done! Sign out and back in to activate admin.");
+      } else {
+        setClaimMsg(data.error ?? "Failed");
+      }
+    } catch {
+      setClaimMsg("Request failed");
+    } finally {
+      setClaiming(false);
+    }
+  }
 
   if (!isLoaded || !user) return null;
 
   return (
-    <div className="absolute top-3 right-3 z-50 flex items-center gap-2 font-mono">
-      {isAdmin && (
-        <a
-          href={`${basePath}/admin`}
-          className="text-[10px] px-2 py-1 border border-amber-900/40 text-amber-400 hover:border-amber-500 rounded transition-all"
+    <div className="absolute top-3 right-3 z-50 flex flex-col items-end gap-1 font-mono">
+      <div className="flex items-center gap-2">
+        {isAdmin && (
+          <a
+            href={`${basePath}/admin`}
+            className="text-[10px] px-2 py-1 border border-amber-900/40 text-amber-400 hover:border-amber-500 rounded transition-all"
+          >
+            Admin
+          </a>
+        )}
+        {!isAdmin && (
+          <button
+            onClick={claimAdmin}
+            disabled={claiming}
+            className="text-[10px] px-2 py-1 border border-purple-900/40 text-purple-400 hover:border-purple-500 rounded transition-all disabled:opacity-50"
+          >
+            {claiming ? "…" : "Claim Admin"}
+          </button>
+        )}
+        <div className="text-[10px] text-slate-600 hidden sm:block">{user.primaryEmailAddress?.emailAddress}</div>
+        <button
+          onClick={() => signOut()}
+          className="text-[10px] px-2 py-1 border border-purple-900/40 text-purple-400 hover:border-purple-500 rounded transition-all"
         >
-          Admin
-        </a>
+          Sign Out
+        </button>
+      </div>
+      {claimMsg && (
+        <div className="text-[10px] text-purple-300 bg-purple-950/80 border border-purple-900/40 rounded px-2 py-1 max-w-[220px] text-right">
+          {claimMsg}
+        </div>
       )}
-      <div className="text-[10px] text-slate-600 hidden sm:block">{user.primaryEmailAddress?.emailAddress}</div>
-      <button
-        onClick={() => signOut()}
-        className="text-[10px] px-2 py-1 border border-purple-900/40 text-purple-400 hover:border-purple-500 rounded transition-all"
-      >
-        Sign Out
-      </button>
     </div>
   );
 }
