@@ -1058,6 +1058,74 @@ function SigBar({ label, value, color }: { label: string; value: number; color: 
   );
 }
 
+// ===================== TRAINING DATASET PANEL =====================
+function TrainingDatasetPanel() {
+  const [stats, setStats] = useState<{
+    total: number; universes: number; avgFitness: number;
+    avgComplexity: number; maxLaws: number; maxAgents: number;
+  } | null>(null);
+  const [error, setError] = useState(false);
+
+  useEffect(() => {
+    const load = () =>
+      fetch("/api/observations/stats")
+        .then(r => r.json())
+        .then(setStats)
+        .catch(() => setError(true));
+    load();
+    const id = setInterval(load, 30_000);
+    return () => clearInterval(id);
+  }, []);
+
+  const handleExport = () => {
+    window.open("/api/observations/export", "_blank");
+  };
+
+  return (
+    <div className="mt-3 p-3 bg-gray-900/60 border border-fuchsia-900/50 rounded-lg">
+      <div className="text-[10px] text-fuchsia-400 uppercase tracking-wider mb-2 font-semibold flex items-center justify-between">
+        <span>⬡ Training Dataset · logged observations</span>
+        {stats && stats.total > 0 && (
+          <button
+            onClick={handleExport}
+            className="text-[9px] px-2 py-0.5 bg-fuchsia-950/60 border border-fuchsia-700/60 hover:border-fuchsia-400 text-fuchsia-300 rounded transition-all normal-case font-normal"
+          >
+            ↓ Export JSONL
+          </button>
+        )}
+      </div>
+      {error ? (
+        <p className="text-[10px] text-gray-600">Could not reach API</p>
+      ) : !stats ? (
+        <p className="text-[10px] text-gray-600">Loading…</p>
+      ) : stats.total === 0 ? (
+        <p className="text-[10px] text-gray-600">No observations yet — first entry logs after 80 ticks</p>
+      ) : (
+        <>
+          <div className="grid grid-cols-3 gap-2 mb-2">
+            <Pill label="Observations" value={String(stats.total)}       color="text-fuchsia-300" />
+            <Pill label="Universes"    value={String(stats.universes)}   color="text-violet-300" />
+            <Pill label="Max laws"     value={String(stats.maxLaws)}     color="text-amber-300" />
+          </div>
+          <div className="grid grid-cols-2 gap-2 mb-2">
+            <Pill label="Avg fitness"    value={`${(stats.avgFitness * 100).toFixed(1)}%`}    color="text-teal-300" />
+            <Pill label="Avg complexity" value={`${(stats.avgComplexity * 100).toFixed(1)}%`} color="text-sky-300" />
+          </div>
+          <div className="text-[9px] text-gray-600 leading-relaxed">
+            Every LLM observation is stored with its full metric context.
+            Export as JSONL (OpenAI fine-tune format) to train a model on this universe's dynamics.
+            {stats.total >= 100 && (
+              <span className="text-fuchsia-400 ml-1">
+                ◈ {stats.total} samples — enough for a first fine-tune run.
+              </span>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 // ===================== MAIN COMPONENT =====================
 export default function UniverseSimulation() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
