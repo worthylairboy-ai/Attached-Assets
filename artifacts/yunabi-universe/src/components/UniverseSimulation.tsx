@@ -38,6 +38,7 @@ const NEIGHBOR_K = 0.14;        // spatial Laplacian coupling (field locality)
 
 // Law discovery
 const SIG_THRESHOLD = 0.22;  // invariant signature similarity threshold
+const LYAP_EPSILON  = 1e-3;  // shadow-field perturbation magnitude (Benettin method)
 const LAW_MATCHES = 2;       // universe matches needed to confirm a law
 
 // Universe lifecycle
@@ -645,6 +646,35 @@ function stepSubLat(sub: SubLat): [Metrics, Float32Array, Float32Array] {
     combined,
     combined2,
   ];
+}
+
+// ── Deterministic shadow step for Lyapunov exponent estimation (Benettin, 1980) ──
+// Applies GP+NN physics WITHOUT stochastic noise to measure deterministic divergence.
+// The real field's omega memory is shared (read-only) to keep the linearisation consistent.
+function shadowStepField(shadow: Float32Array, psi2Mean: Float32Array, sub: SubLat): Float32Array {
+  const next = new Float32Array(N);
+  const lap  = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    let s = 0;
+    for (const ni of NEIGHBORS[i]) s += shadow[ni] - shadow[i];
+    lap[i] = s / Math.max(NEIGHBORS[i].length, 1);
+  }
+  for (let i = 0; i < N; i++) {
+    const x1 = shadow[i] + OMEGA_K * sub.omegaMid[i];
+    let gpPhi = 0, wSum = 0;
+    for (let r = 0; r < sub.rules.length; r++) {
+      const w = Math.max(0.01, sub.weights[r]);
+      gpPhi += w * evalNode(sub.rules[r], x1, psi2Mean[i], sub.omegaFast[i], sub.omegaMid[i], sub.omegaSlow[i]);
+      wSum += w;
+    }
+    gpPhi /= wSum;
+    const nnPhi = evalNN(sub.nnWeights, [x1, psi2Mean[i], sub.omegaFast[i], sub.omegaMid[i], sub.omegaSlow[i], lap[i] / 4]);
+    const phi      = 0.5 * gpPhi + 0.5 * nnPhi;
+    const proposed = shadow[i] + sub.alpha * phi + NEIGHBOR_K * lap[i]; // no β·ξ noise
+    const delta    = Math.max(-MAX_DELTA, Math.min(MAX_DELTA, proposed - shadow[i]));
+    next[i] = Math.max(-20, Math.min(20, shadow[i] + delta));
+  }
+  return next;
 }
 
 function mutateSub(sub: SubLat): SubLat {
@@ -1354,6 +1384,12 @@ export default function UniverseSimulation() {
   const predLastVecRef  = useRef<number[] | null>(null);
   const predLastTickRef = useRef(0);
   const predLossHistRef = useRef<number[]>([]);
+  // ── Lyapunov exponent estimation ──
+  const lyapShadowRef  = useRef<Float32Array | null>(null);
+  const lyapSumRef     = useRef(0);
+  const lyapCountRef   = useRef(0);
+  const lyapBestIdxRef = useRef(-1);
+  const [lyapunov, setLyapunov] = useState<number | null>(null);
 
   const [running, setRunning] = useState(true);
   const [observerText, setObserverText] = useState<string>("");
@@ -1499,7 +1535,7 @@ export default function UniverseSimulation() {
       for (let _s = 0; _s < _steps; _s++) {
       if (runningRef.current && popRef.current.length > 0) {
         tickRef.current++;
-        let bestF = -1, bestMetrics: Metrics | null = null, bestFormula = "";
+        let bestF = -1, bestMetrics: Metrics | null = null, bestFormula = "", bestIdx = 0;
 
         for (let i = 0; i < popRef.current.length; i++) {
           const sub = popRef.current[i];
@@ -1511,7 +1547,7 @@ export default function UniverseSimulation() {
           const effectiveFitness = Math.min(1, metrics.fitness + noveltyBonus);
           fitnessScoresRef.current[i] = (fitnessScoresRef.current[i] ?? 0) * 0.9 + effectiveFitness * 0.1;
           if (metrics.fitness > bestF) {
-            bestF = metrics.fitness; bestMetrics = metrics;
+            bestF = metrics.fitness; bestMetrics = metrics; bestIdx = i;
             combinedRef.current = combined; combined2Ref.current = combined2;
             bestFormula = sub.rules.length > 1
               ? sub.rules.map((r, j) => `${sub.weights[j].toFixed(1)}·${descNode(r)}`).join(" + ")
@@ -1528,6 +1564,42 @@ export default function UniverseSimulation() {
           if (metrics.complexity > universePeakComplexityRef.current) universePeakComplexityRef.current = metrics.complexity;
           if (metrics.sig.stability > universePeakStabilityRef.current) universePeakStabilityRef.current = metrics.sig.stability;
           if (bestFormula) universeBestFormulaRef.current = bestFormula;
+        }
+
+        // ── Lyapunov exponent (Benettin shadow-field) ──────────────────────────────
+        if (popRef.current.length > 0) {
+          const bestSub = popRef.current[bestIdx];
+          // Re-initialise shadow if best sublat changed or shadow collapsed
+          if (lyapBestIdxRef.current !== bestIdx || lyapShadowRef.current === null) {
+            const ref = bestSub.obs[0];
+            const shadow = new Float32Array(N);
+            for (let i = 0; i < N; i++) shadow[i] = ref[i] + LYAP_EPSILON * (Math.random() * 2 - 1);
+            lyapShadowRef.current = shadow;
+            lyapSumRef.current    = 0;
+            lyapCountRef.current  = 0;
+            lyapBestIdxRef.current = bestIdx;
+          }
+          // Compute Ψ₂ mean for cross-species input (same as stepSubLat)
+          const psi2Mean = new Float32Array(N);
+          for (let i = 0; i < N; i++) psi2Mean[i] = bestSub.obs2.reduce((s, o) => s + o[i], 0) / NUM_OBS;
+          // Step shadow deterministically (no noise)
+          const newShadow = shadowStepField(lyapShadowRef.current, psi2Mean, bestSub);
+          // Measure RMS separation from real obs[0] mean
+          const refField = bestSub.obs[0];
+          let d2 = 0;
+          for (let i = 0; i < N; i++) { const diff = newShadow[i] - refField[i]; d2 += diff * diff; }
+          const d = Math.sqrt(d2 / N);
+          if (d > 1e-12 && isFinite(d) && d < 1e3) {
+            lyapSumRef.current  += Math.log(d / LYAP_EPSILON);
+            lyapCountRef.current++;
+            // Renormalise shadow back to distance LYAP_EPSILON from real field
+            const scale = LYAP_EPSILON / d;
+            for (let i = 0; i < N; i++) lyapShadowRef.current![i] = refField[i] + (newShadow[i] - refField[i]) * scale;
+            // Publish every 20 ticks (enough samples to smooth transient)
+            if (lyapCountRef.current % 20 === 0) setLyapunov(lyapSumRef.current / lyapCountRef.current);
+          } else {
+            lyapShadowRef.current = null; // diverged/collapsed — reinit next tick
+          }
         }
 
         // ── Extinction guard: if best field is collapsing toward zero, inject energy ──
@@ -2174,6 +2246,24 @@ export default function UniverseSimulation() {
           <Pill label="Laws ⚖"      value={String(stats.lawCount)}                     color={lawsColor} />
           <Pill label="Revivals ✺"  value={String(stats.revivals ?? 0)}                color={(stats.revivals ?? 0) > 0 ? "text-rose-400" : "text-gray-500"} />
         </div>
+
+        {/* Lyapunov exponent — chaos/order classifier */}
+        {lyapunov !== null && (() => {
+          const isChaotic = lyapunov > 0.05;
+          const isStable  = lyapunov < -0.05;
+          return (
+            <div className={`mt-2 flex items-center gap-3 px-3 py-2 rounded-lg border ${isChaotic ? 'border-rose-900/60 bg-rose-950/20' : isStable ? 'border-cyan-900/60 bg-cyan-950/20' : 'border-amber-900/60 bg-amber-950/20'}`}>
+              <span className="text-[10px] text-gray-500 font-semibold uppercase tracking-wider shrink-0">λ₁ Lyapunov</span>
+              <span className={`text-base font-mono font-bold tabular-nums ${isChaotic ? 'text-rose-400' : isStable ? 'text-cyan-400' : 'text-amber-300'}`}>
+                {lyapunov >= 0 ? '+' : ''}{lyapunov.toFixed(4)}
+              </span>
+              <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${isChaotic ? 'bg-rose-900/50 text-rose-200' : isStable ? 'bg-cyan-900/50 text-cyan-200' : 'bg-amber-900/50 text-amber-200'}`}>
+                {isChaotic ? '▲ CHAOTIC' : isStable ? '▼ STABLE' : '◈ EDGE OF CHAOS'}
+              </span>
+              <span className="text-[9px] text-gray-700 ml-auto font-mono">Benettin shadow-field</span>
+            </div>
+          );
+        })()}
 
         {/* Weather + pattern stability */}
         <div className="mt-2 grid grid-cols-2 sm:grid-cols-5 gap-2">

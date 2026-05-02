@@ -111,7 +111,7 @@ React + Vite web app: **Yunabi Discovery Engine** — a 16×16×16 (4096-cell) 3
 **4 AI Layers (all implemented)**:
 1. **NN Physics** (`NNWeights`, `mkNN`, `evalNN`, `mutNN`): MLP 6→5→1 (tanh), blended 50/50 with GP tree every tick, co-evolves with rules via mutation each generation
 2. **Intelligence Fitness** (`predScore`, `homeostasisScore`): predictive accuracy (Ω_slow vs current field) + homeostasis (24-tick energy variance), contribute 13%+9% to fitness
-3. **LLM Observer** (POST `/api/observe`): sends state snapshot every 80 ticks, displays AI commentary; 3 action buttons (inject storm, boost coupling, add seed)
+3. **LLM Observer** (POST `/api/observe`): sends state snapshot every 80 ticks, displays AI commentary + PREDICTION line; scores previous prediction on next call; 3 action buttons
 4. **Replicating Agents** (`Agent`, `mkAgent`, `evalAgentBrain`, `mutAgentBrain`): discrete entities on lattice, brain MLP 4→4→3, sense Ψ₁+Ψ₂, inject into field, reproduce at energy≥9, die at energy≤-1 or age≥250, max 24 agents
 
 **Predictor NN** (in-browser, `initPredNN`/`predNNForward`/`predNNStep`/`metricsToVec`):
@@ -119,6 +119,14 @@ React + Vite web app: **Yunabi Discovery Engine** — a 16×16×16 (4096-cell) 3
 - Inputs: [fitness, complexity, phaseSep, predScore, homeostasis, agentFrac, lawFrac]
 - Trains online every 80 ticks via mini-batch SGD (lr=0.015, 20 steps/update, buffer 200 samples)
 - Predicts next-80-tick state; displays dual bar (now vs predicted) with delta for each metric
-- Pure in-browser JS — no external API, zero latency, improves continuously as simulation runs
+
+**Scientific improvements (latest session)**:
+- **GP Crossover** (`crossoverNode`, `crossoverSub`): subtree gene-splicing between the top-2 elites; generation evolution is now `[eliteA, eliteB, crossover(A,B), mutate(roulette)]`
+- **Statistical law confidence** (`lawConfidence`): confidence = matchFactor × (0.35 + 0.65 × tightness) where tightness = 1 − meanDist/SIG_THRESHOLD; `DiscoveredLaw` tracks `sigSamples[]` and `confidence` per law; Laws panel shows `XX% conf` badge
+- **LLM hypothesis testing**: observe.ts prompts for `PREDICTION: fitness=X stability=Y spatialOrder=Z`; on next call, includes previous prediction for scoring; stored in `observations.prediction` DB column; frontend tracks and displays the prediction
+- **Lyapunov exponent** (`shadowStepField`, Benettin 1980): maintains a shadow field perturbed by ε=1e-3; each tick applies deterministic physics (no noise) to the shadow, accumulates log(d/ε) per tick, renormalises to keep separation at ε; λ₁ displayed with regime badge (▲ CHAOTIC λ>0.05 / ◈ EDGE λ≈0 / ▼ STABLE λ<-0.05)
+
+**DB schema** (`lib/db/src/schema/observations.ts`):
+- `observations` table: id, universe, tick, formula, fitness, complexity, phase_sep, pred_score, homeostasis, agent_count, laws, observation (text), prediction (text, nullable), created_at
 
 **API**: `POST /api/observe` (gpt-5-nano via @workspace/integrations-openai-ai-server SDK, max_completion_tokens=8192)
