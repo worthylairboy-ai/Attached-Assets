@@ -22,6 +22,8 @@ const NUM_OBS = 2;
 const POP_SIZE = 4;
 const TICKS_PER_GEN = 20;
 const PARETO_W_NOV = 0.25;  // novelty weight in Pareto front tiebreaking (empirically optimal: benchmark sweep 80 trials × 7 weights)
+const PERM_M   = 3;          // embedding dimension for permutation entropy (m=3 → 3!=6 ordinal patterns)
+const PERM_BUF = 40;         // rolling buffer of mean-field values for H_p estimation
 const MAX_LEGACY = 8;
 const MAX_HISTORY = 30;
 const MAX_LAWS = 8;
@@ -147,6 +149,53 @@ function descNode(n: PN, d = 0): string {
     return `(${descNode(n.l!, d + 1)}${n.op}${descNode(n.r!, d + 1)})`;
   }
   return `[${descNode(n.cond!, d + 1)}>0?${descNode(n.tr!, d + 1)}:${descNode(n.fl!, d + 1)}]`;
+}
+
+// ── Node count: structural size of a GP formula tree ─────────────────────
+function nodeCountPN(n: PN | null | undefined): number {
+  if (!n) return 0;
+  return 1 + nodeCountPN(n.l) + nodeCountPN(n.r) + nodeCountPN(n.cond) + nodeCountPN(n.tr) + nodeCountPN(n.fl);
+}
+
+// ── Minimum Description Length score (lower = better law) ─────────────────
+// MDL = model_bits + residual_bits
+//   model_bits    ≈ nodeCount × 2.5  (bits to describe the formula structure)
+//   residual_bits ≈ (1−fitness) × 40 (bits the formula fails to explain)
+// Trades off formula simplicity vs prediction accuracy (Occam's razor formalised).
+function mdlScore(formula: PN, fitness: number): number {
+  return nodeCountPN(formula) * 2.5 + Math.max(0, 1 - fitness) * 40;
+}
+
+// ── Permutation entropy H_p ∈ [0,1]  (Bandt & Pompe, 2002) ───────────────
+// Measures ordinal complexity of a scalar time series.
+// H_p ≈ 0: perfectly regular/periodic.   H_p ≈ 1: maximally complex/noise-like.
+// Together with λ₁ (Lyapunov) it produces a full 2-D dynamical portrait:
+//   λ₁>0, H_p high  → fully chaotic (noisy)
+//   λ₁>0, H_p low   → deterministic strange attractor  ← GP works best here
+//   λ₁<0, H_p low   → regular / periodic
+//   λ₁<0, H_p high  → stochastic noise
+function permEntropyHP(hist: number[], m: number): number {
+  if (hist.length < m) return 0;
+  const counts = new Map<string, number>();
+  let total = 0;
+  for (let i = 0; i <= hist.length - m; i++) {
+    const win = hist.slice(i, i + m);
+    const pat = Array.from({ length: m }, (_, k) => k)
+      .sort((a, b) => win[a] - win[b])
+      .join('');
+    counts.set(pat, (counts.get(pat) ?? 0) + 1);
+    total++;
+  }
+  if (total === 0) return 0;
+  let H = 0;
+  for (const count of counts.values()) {
+    const p = count / total;
+    if (p > 0) H -= p * Math.log2(p);
+  }
+  // Normalise by max entropy log₂(m!): m=3 → log₂(6) ≈ 2.585
+  const factorials = [1, 1, 2, 6, 24, 120];
+  const maxH = Math.log2(factorials[m] ?? 120);
+  return maxH > 0 ? Math.min(1, H / maxH) : 0;
 }
 
 // ===================== NEURAL NETWORK RULES (Step 1) =====================
@@ -1475,6 +1524,9 @@ export default function UniverseSimulation() {
   const chiHistRef         = useRef<number[]>([]);
   const phaseTransCountRef = useRef(0);
   const lyapPeakRef        = useRef(0); // most extreme λ₁ seen this epoch (signed)
+  // ── Permutation entropy H_p (Bandt-Pompe 2002) ──
+  const fieldMeanHistRef   = useRef<number[]>([]);
+  const [permEnt, setPermEnt] = useState<number | null>(null);
 
   const [running, setRunning] = useState(true);
   const [observerText, setObserverText] = useState<string>("");
@@ -1730,6 +1782,18 @@ export default function UniverseSimulation() {
           // Track most extreme λ₁ (signed) seen this epoch
           if (lyapunov !== null) {
             if (Math.abs(lyapunov) > Math.abs(lyapPeakRef.current)) lyapPeakRef.current = lyapunov;
+          }
+        }
+
+        // ── Permutation entropy H_p (Bandt-Pompe 2002) ──────────────────────────────
+        {
+          const field = combinedRef.current;
+          let sum = 0;
+          for (let i = 0; i < N; i++) sum += field[i];
+          fieldMeanHistRef.current.push(sum / N);
+          if (fieldMeanHistRef.current.length > PERM_BUF) fieldMeanHistRef.current.shift();
+          if (tickRef.current % 10 === 0 && fieldMeanHistRef.current.length >= PERM_M) {
+            setPermEnt(permEntropyHP(fieldMeanHistRef.current, PERM_M));
           }
         }
 
@@ -2065,6 +2129,7 @@ export default function UniverseSimulation() {
           universeBestFormulaRef.current = "";
           phaseTransCountRef.current = 0; // reset phase transition counter
           lyapPeakRef.current = 0;        // reset peak Lyapunov tracker
+          fieldMeanHistRef.current = [];  // reset H_p field-mean buffer
           // Re-seed population: top survivor stays, others are fresh + one legacy injection
           const topSub = popRef.current[0];
           const newPop2: SubLat[] = [topSub];
@@ -2488,6 +2553,32 @@ export default function UniverseSimulation() {
                 {isChaotic ? '▲ CHAOTIC' : isStable ? '▼ STABLE' : '◈ EDGE OF CHAOS'}
               </span>
               <span className="text-[9px] text-gray-700 ml-auto font-mono">Benettin shadow-field</span>
+            </div>
+          );
+        })()}
+
+        {/* Permutation entropy H_p + MDL score — 2-D dynamical portrait (Bandt & Pompe 2002) */}
+        {permEnt !== null && (() => {
+          const isComplex = permEnt > 0.75;
+          const isSimple  = permEnt < 0.30;
+          const mdl       = bestRuleRef.current ? mdlScore(bestRuleRef.current, stats.fitness ?? 0) : null;
+          return (
+            <div className={`mt-2 flex items-center gap-3 px-3 py-2 rounded-lg border ${isComplex ? 'border-violet-900/60 bg-violet-950/20' : isSimple ? 'border-teal-900/60 bg-teal-950/20' : 'border-gray-800 bg-gray-900/60'}`}>
+              <span className="text-[10px] text-gray-500 font-semibold uppercase tracking-wider shrink-0">H_p Entropy</span>
+              <span className={`text-base font-mono font-bold tabular-nums ${isComplex ? 'text-violet-300' : isSimple ? 'text-teal-300' : 'text-amber-300'}`}>
+                {permEnt.toFixed(3)}
+              </span>
+              <span className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${isComplex ? 'bg-violet-900/50 text-violet-200' : isSimple ? 'bg-teal-900/50 text-teal-200' : 'bg-amber-900/40 text-amber-200'}`}>
+                {isComplex ? '◈ COMPLEX' : isSimple ? '◉ REGULAR' : '◎ MIXED'}
+              </span>
+              {mdl !== null && (
+                <span className="text-[10px] font-mono ml-auto flex items-center gap-1.5">
+                  <span className="text-gray-600 uppercase tracking-wider">MDL</span>
+                  <span className={`font-bold tabular-nums ${mdl < 15 ? 'text-emerald-300' : mdl < 30 ? 'text-amber-300' : 'text-rose-400'}`}>{mdl.toFixed(1)}</span>
+                  <span className="text-gray-700">bits</span>
+                </span>
+              )}
+              <span className="text-[9px] text-gray-700 font-mono">Bandt-Pompe</span>
             </div>
           );
         })()}
