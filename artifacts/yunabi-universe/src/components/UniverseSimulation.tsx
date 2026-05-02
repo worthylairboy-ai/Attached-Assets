@@ -24,6 +24,8 @@ const TICKS_PER_GEN = 20;
 const PARETO_W_NOV = 0.25;  // novelty weight in Pareto front tiebreaking (empirically optimal: benchmark sweep 80 trials × 7 weights)
 const PERM_M   = 3;          // embedding dimension for permutation entropy (m=3 → 3!=6 ordinal patterns)
 const PERM_BUF = 40;         // rolling buffer of mean-field values for H_p estimation
+const XI_DMAX  = 8;          // max axial distance (cells) for spatial correlation length ξ
+const XI_NSAMP = 150;        // cell pairs sampled per distance level
 const MAX_LEGACY = 8;
 const MAX_HISTORY = 30;
 const MAX_LAWS = 8;
@@ -196,6 +198,51 @@ function permEntropyHP(hist: number[], m: number): number {
   const factorials = [1, 1, 2, 6, 24, 120];
   const maxH = Math.log2(factorials[m] ?? 120);
   return maxH > 0 ? Math.min(1, H / maxH) : 0;
+}
+
+// ── Spatial correlation length ξ  (Pearson C(r) decay, axial sampling) ──────
+// For each distance r = 1..XI_DMAX, samples XI_NSAMP random cell pairs displaced
+// by exactly r cells along a random lattice axis (periodic boundary).
+// Normalised correlation ρ(r) = C(r)/C(0) decays from 1→0 as r grows.
+// ξ = distance where ρ first crosses 1/e ≈ 0.368 (exponential-decay convention).
+// Interpretation:
+//   ξ < 2 cells  → LOCAL physics — cells barely talk to neighbours
+//   ξ 2–5 cells  → MID-RANGE — structured but bounded influence
+//   ξ > 5 cells  → LONG-RANGE order — correlated across the whole lattice
+// Near a phase transition (χ spike), ξ should diverge — confirming criticality.
+function spatialCorrLength(field: Float32Array, size: number): number {
+  const Nf = size * size * size;
+  const S2 = size * size;
+  let mean = 0;
+  for (let i = 0; i < Nf; i++) mean += field[i];
+  mean /= Nf;
+  let c0 = 0;
+  for (let i = 0; i < Nf; i++) c0 += (field[i] - mean) ** 2;
+  c0 /= Nf;
+  if (c0 < 1e-8) return 0; // flat field — no structure
+  const corr: number[] = [];
+  for (let r = 1; r <= XI_DMAX; r++) {
+    let cr = 0;
+    for (let s = 0; s < XI_NSAMP; s++) {
+      const ix = Math.floor(Math.random() * size);
+      const iy = Math.floor(Math.random() * size);
+      const iz = Math.floor(Math.random() * size);
+      const axis = s % 3;
+      const jx = axis === 0 ? (ix + r) % size : ix;
+      const jy = axis === 1 ? (iy + r) % size : iy;
+      const jz = axis === 2 ? (iz + r) % size : iz;
+      cr += (field[ix * S2 + iy * size + iz] - mean) * (field[jx * S2 + jy * size + jz] - mean);
+    }
+    corr.push(cr / XI_NSAMP / c0);
+  }
+  const threshold = 1 / Math.E; // ≈ 0.368
+  for (let r = 0; r < corr.length - 1; r++) {
+    if (corr[r] >= threshold && corr[r + 1] < threshold) {
+      const t = (threshold - corr[r]) / (corr[r + 1] - corr[r]);
+      return (r + 1) + t; // interpolated crossing in cells
+    }
+  }
+  return corr[corr.length - 1] >= threshold ? XI_DMAX + 1 : 0.5;
 }
 
 // ===================== NEURAL NETWORK RULES (Step 1) =====================
@@ -1527,6 +1574,8 @@ export default function UniverseSimulation() {
   // ── Permutation entropy H_p (Bandt-Pompe 2002) ──
   const fieldMeanHistRef   = useRef<number[]>([]);
   const [permEnt, setPermEnt] = useState<number | null>(null);
+  // ── Spatial correlation length ξ ──
+  const [corrLength, setCorrLength] = useState<number | null>(null);
 
   const [running, setRunning] = useState(true);
   const [observerText, setObserverText] = useState<string>("");
@@ -1795,6 +1844,11 @@ export default function UniverseSimulation() {
           if (tickRef.current % 10 === 0 && fieldMeanHistRef.current.length >= PERM_M) {
             setPermEnt(permEntropyHP(fieldMeanHistRef.current, PERM_M));
           }
+        }
+
+        // ── Spatial correlation length ξ (every 20 ticks — O(XI_DMAX × XI_NSAMP)) ──────
+        if (tickRef.current % 20 === 0) {
+          setCorrLength(spatialCorrLength(combinedRef.current, S));
         }
 
         // ── Extinction guard: if best field is collapsing toward zero, inject energy ──
@@ -2579,6 +2633,26 @@ export default function UniverseSimulation() {
                 </span>
               )}
               <span className="text-[9px] text-gray-700 font-mono">Bandt-Pompe</span>
+            </div>
+          );
+        })()}
+
+        {/* Spatial correlation length ξ */}
+        {corrLength !== null && (() => {
+          const isLong  = corrLength > 5;
+          const isShort = corrLength < 2;
+          const overMax = corrLength > XI_DMAX;
+          return (
+            <div className={`mt-2 flex items-center gap-3 px-3 py-2 rounded-lg border ${isLong ? 'border-emerald-900/60 bg-emerald-950/20' : isShort ? 'border-gray-800 bg-gray-900/60' : 'border-sky-900/60 bg-sky-950/20'}`}>
+              <span className="text-[10px] text-gray-500 font-semibold uppercase tracking-wider shrink-0">ξ Corr. Length</span>
+              <span className={`text-base font-mono font-bold tabular-nums ${isLong ? 'text-emerald-300' : isShort ? 'text-gray-400' : 'text-sky-300'}`}>
+                {overMax ? `>${XI_DMAX}` : corrLength.toFixed(1)}
+              </span>
+              <span className="text-[10px] text-gray-600 font-mono">cells</span>
+              <span className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${isLong ? 'bg-emerald-900/40 text-emerald-200' : isShort ? 'bg-gray-800 text-gray-400' : 'bg-sky-900/40 text-sky-200'}`}>
+                {isLong ? '⟷ LONG-RANGE' : isShort ? '· LOCAL' : '↔ MID-RANGE'}
+              </span>
+              <span className="text-[9px] text-gray-700 font-mono ml-auto">Pearson C(r)/C(0)</span>
             </div>
           );
         })()}
